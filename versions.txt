@@ -1,0 +1,3 @@
+# eboot.bin SHA-256 -> status. "tested" builds and plays; anything else is allowed with a warning.
+# <sha256> <status> <title id> <app version> <notes>
+098c255a2adf689477abd69e8365f56ee35f8252baad17a2baaf3ff90ac52f0a tested CUSA00021 01.00 US digital (UP0001)

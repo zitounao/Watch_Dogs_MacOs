@@ -1,0 +1,1878 @@
+diff --git a/3rdparty/gcn-recompiler/include/gcn_recompiler.h b/3rdparty/gcn-recompiler/include/gcn_recompiler.h
+index 5c429db..99b0be4 100644
+--- a/3rdparty/gcn-recompiler/include/gcn_recompiler.h
++++ b/3rdparty/gcn-recompiler/include/gcn_recompiler.h
+@@ -141,6 +141,19 @@ typedef struct gcn_profile {
+                                                          I/J barycentric VGPRs from plain inputs that
+                                                          gcn_shader_vertex_params_msl's vertex shader
+                                                          writes (see GCN_VERTEX_PARAM_STRIDE) */
++    bool supports_native_barycentrics;                /* false; with supports_expanded_vertex_params:
++                                                         the center I/J (GCN_BARY_SMOOTH from
++                                                         BaryCoordSmooth, GCN_BARY_NOPERSP) come from
++                                                         [[barycentric_coord]] instead of the
++                                                         expansion and are left out of
++                                                         gcn_shader_info.barycentric_inputs, so a PS
++                                                         that reads only those needs no expansion of
++                                                         its draws. Centroid, sample and pull-model
++                                                         I/J still come from the expansion. RectList
++                                                         draws are always expanded to two triangles,
++                                                         and [[barycentric_coord]] is then relative to
++                                                         each triangle, not to the rectangle's three
++                                                         vertices. */
+ } gcn_profile;
+ 
+ /* supports_expanded_vertex_params: vertex k (0..2) of the primitive's per-vertex parameter at
+@@ -907,6 +920,18 @@ GCN_API gcn_status gcn_shader_vertex_params_msl(const gcn_shader* vs, const gcn_
+                                                 uint64_t vertex_param_locations, uint32_t barycentric_inputs,
+                                                 gcn_rectlist_msl* out, char* err, size_t err_size);
+ 
++/* RectList draws whose PS reads parameters per vertex or the I/J barycentrics: the same capture
++ * variant, and an expansion vertex shader that draws 6 vertices per rectangle as
++ * gcn_shader_rectlist_msl's does (the fourth vertex is the sum of the other two minus the corner,
++ * for the position and every output). Every vertex carries, as gcn_shader_vertex_params_msl's,
++ * the parameter of the rectangle's three vertices (in the draw's order) at L + k *
++ * GCN_VERTEX_PARAM_STRIDE, and its I/J relative to those three vertices ((0,0), (1,0), (0,1) at
++ * them; at the fourth vertex the sum of the other two minus the corner's) at
++ * GCN_BARY_INPUT_LOCATION + q. Free with gcn_rectlist_msl_free(). */
++GCN_API gcn_status gcn_shader_rect_vertex_params_msl(const gcn_shader* vs, const gcn_msl_options* opt,
++                                                     uint64_t vertex_param_locations, uint32_t barycentric_inputs,
++                                                     gcn_rectlist_msl* out, char* err, size_t err_size);
++
+ /* ---- Tessellation & Geometry Shader MSL Compilation -------------------------------------- */
+ 
+ /* Reserved Metal buffer slots for inter-stage communication in tessellation (LS -> HS -> TES)
+diff --git a/3rdparty/gcn-recompiler/src/api/gcn_msl.cpp b/3rdparty/gcn-recompiler/src/api/gcn_msl.cpp
+index 92f4aad..c694adc 100644
+--- a/3rdparty/gcn-recompiler/src/api/gcn_msl.cpp
++++ b/3rdparty/gcn-recompiler/src/api/gcn_msl.cpp
+@@ -429,6 +429,13 @@ bool ConvertOnce(const std::vector<uint32_t>& spirv, const gcn_msl_options& opt,
+             break;
+         }
+     }
++    // PS4Recomp: Metal vertex functions have no [[thread_execution_width]] /
++    // [[threads_per_simdgroup]] input, which SPIRV-Cross uses for SubgroupSize and for the ballot
++    // lowerings that need it (BallotFindLSB/MSB, BallotBitCount). Apple GPUs run 32-wide
++    // SIMD-groups, so vertex functions take the size as a constant.
++    if (msl.get_execution_model() == spv::ExecutionModelVertex && !mo.vertex_for_tessellation) {
++        mo.fixed_subgroup_size = 32;
++    }
+     msl.set_msl_options(mo);
+ 
+     if (role == StageRole::TessControl) {
+diff --git a/3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp b/3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp
+index 71add34..b8e85a0 100644
+--- a/3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp
++++ b/3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp
+@@ -26,6 +26,7 @@
+ #include "compat/host_fp_env.h"
+ #include "compat/shim.h"
+ #include "shader_recompiler/backend/spirv/emit_spirv.h"
++#include "shader_recompiler/backend/spirv/spirv_emit_context.h" // IsNativeBarycentric
+ #include "shader_recompiler/frontend/fetch_shader.h"
+ #include "shader_recompiler/info.h"
+ #include "shader_recompiler/profile.h"
+@@ -86,6 +87,7 @@ Profile ToProfile(const gcn_profile& p) {
+         p.supports_amd_shader_explicit_vertex_parameter;
+     r.supports_fragment_shader_barycentric = p.supports_fragment_shader_barycentric;
+     r.supports_expanded_vertex_params = p.supports_expanded_vertex_params;
++    r.supports_native_barycentrics = p.supports_native_barycentrics;
+     r.supports_shader_stencil_export = p.supports_shader_stencil_export;
+     r.needs_lds_barriers = p.needs_lds_barriers;
+     r.needs_buffer_offsets = p.needs_buffer_offsets;
+@@ -1109,7 +1111,9 @@ GCN_API void gcn_shader_get_info(const gcn_shader* s, gcn_shader_info* o) {
+             {A::BaryCoordNoPerspSample, GCN_BARY_NOPERSP_SAMPLE},
+         }};
+         for (const auto& [attr, q] : kBary) {
+-            if (info.loads.GetAny(attr)) {
++            // the center I/J of supports_native_barycentrics need no expansion
++            if (info.loads.GetAny(attr) &&
++                !Shader::Backend::SPIRV::IsNativeBarycentric(s->profile, attr)) {
+                 o->barycentric_inputs |= 1u << q;
+             }
+         }
+diff --git a/3rdparty/gcn-recompiler/src/api/gcn_rectlist.cpp b/3rdparty/gcn-recompiler/src/api/gcn_rectlist.cpp
+index b38d445..de73a3e 100644
+--- a/3rdparty/gcn-recompiler/src/api/gcn_rectlist.cpp
++++ b/3rdparty/gcn-recompiler/src/api/gcn_rectlist.cpp
+@@ -186,11 +186,14 @@ int UserLocation(const Member& m) {
+     return std::atoi(m.attr.c_str() + 9);
+ }
+ 
+-// Triangles with per-vertex parameters (gcn_shader_vertex_params_msl): 3 vertices per triangle,
+-// each with its own outputs plus, for every location in pv_mask, the parameter of all three
+-// vertices and, for every qualifier in bary_mask, the I/J barycentrics of its corner.
+-std::string TriangleMsl(const std::vector<Member>& members, uint32_t stride, uint64_t pv_mask,
+-                        uint32_t bary_mask) {
++// Primitives with per-vertex parameters: 3 vertices per triangle (gcn_shader_vertex_params_msl)
++// or 6 per rectangle (gcn_shader_rect_vertex_params_msl), each with its own outputs plus, for every
++// location in pv_mask, the parameter of the primitive's three vertices and, for every qualifier
++// in bary_mask, its I/J. A rectangle's three vertices are those of the draw, in the draw's order;
++// its fourth vertex and the I/J there are the sum of the two others minus the corner, as for the
++// outputs (ExpandMsl), so I/J interpolate to the same values the outputs do.
++std::string ParamsMsl(const std::vector<Member>& members, const Member& pos, uint32_t stride,
++                      uint64_t pv_mask, uint32_t bary_mask, bool rects) {
+     std::string in_struct = "struct main0_out\n{\n", out_struct = "struct spvTriOut\n{\n", body;
+     for (const Member& m : members) {
+         const std::string arr = m.array ? " [" + std::to_string(m.array) + "]" : "";
+@@ -198,9 +201,9 @@ std::string TriangleMsl(const std::vector<Member>& members, uint32_t stride, uin
+         out_struct += "    " + m.type + " " + m.name + " [[" + m.attr + "]]" + arr + ";\n";
+         if (m.array) {
+             body += "    for (uint j = 0; j < " + std::to_string(m.array) + "u; j++) {\n        out." + m.name +
+-                    "[j] = v[corner]." + m.name + "[j];\n    }\n";
++                    "[j] = w." + m.name + "[j];\n    }\n";
+         } else {
+-            body += "    out." + m.name + " = v[corner]." + m.name + ";\n";
++            body += "    out." + m.name + " = w." + m.name + ";\n";
+         }
+     }
+     for (uint32_t loc = 0; loc < 64; loc++) {
+@@ -222,7 +225,7 @@ std::string TriangleMsl(const std::vector<Member>& members, uint32_t stride, uin
+             // a parameter the vertex shader does not write reads 0, as from an unwritten export
+             body += "    out." + name + " = " + (src ? "v[" + std::to_string(k) + "]." + src->name : type + "(0)") + ";\n";
+         }
+-        if (src) { // the triangle's vertex 0 also at the parameter's own location
++        if (src) { // the primitive's vertex 0 also at the parameter's own location
+             body += "    out." + src->name + " = v[0]." + src->name + ";\n";
+         }
+     }
+@@ -236,9 +239,14 @@ std::string TriangleMsl(const std::vector<Member>& members, uint32_t stride, uin
+     in_struct += "};";
+     out_struct += "};";
+     std::string s;
+-    s += "// Triangles with per-vertex parameters (gcn_shader_vertex_params_msl): 3 vertices per\n"
+-         "// triangle from the captured vertices of the guest vertex shader.\n"
+-         "#include <metal_stdlib>\n"
++    if (rects) {
++        s += "// Rectangles with per-vertex parameters (gcn_shader_rect_vertex_params_msl): 6 vertices\n"
++             "// per rectangle from the 3 captured vertices of the guest vertex shader.\n";
++    } else {
++        s += "// Triangles with per-vertex parameters (gcn_shader_vertex_params_msl): 3 vertices per\n"
++             "// triangle from the captured vertices of the guest vertex shader.\n";
++    }
++    s += "#include <metal_stdlib>\n"
+          "using namespace metal;\n\n";
+     s += in_struct + "\n\n" + out_struct + "\n\n";
+     s += "static_assert(sizeof(main0_out) == " + std::to_string(stride) + ", \"captured vertex layout\");\n\n";
+@@ -247,18 +255,57 @@ std::string TriangleMsl(const std::vector<Member>& members, uint32_t stride, uin
+          "                       const device uint* spvRectParams [[buffer(2)]],\n"
+          "                       uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]],\n"
+          "                       uint gl_BaseInstance [[base_instance]])\n"
+-         "{\n"
+-         "    const uint tri = gl_VertexIndex / 3u;\n"
+-         "    const uint corner = gl_VertexIndex % 3u;\n"
+-         "    const device main0_out* in = spvRectIn + (gl_InstanceIndex - gl_BaseInstance) * spvRectParams[0];\n"
+-         "    uint3 slot = uint3(0u, 1u, 2u) + tri * 3u;\n"
++         "{\n";
++    s += std::string("    const uint prim = gl_VertexIndex / ") + (rects ? "6u" : "3u") + ";\n";
++    s += "    const device main0_out* in = spvRectIn + (gl_InstanceIndex - gl_BaseInstance) * spvRectParams[0];\n"
++         "    uint3 slot = uint3(0u, 1u, 2u) + prim * 3u;\n"
+          "    if (spvRectParams[1] == 0u) {\n"
+          "        slot = uint3(spvRectSlots[slot.x], spvRectSlots[slot.y], spvRectSlots[slot.z]);\n"
+          "    }\n"
+          "    const main0_out v[3] = {in[slot.x], in[slot.y], in[slot.z]};\n"
+-         "    // GCN's I and J are the weights of the triangle's vertices 1 and 2\n"
+-         "    const float2 ij = float2(corner == 1u ? 1.0 : 0.0, corner == 2u ? 1.0 : 0.0);\n"
+-         "    spvTriOut out = {};\n";
++         "    // GCN's I and J are the weights of the primitive's vertices 1 and 2\n"
++         "    const float2 ij3[3] = {float2(0.0, 0.0), float2(1.0, 0.0), float2(0.0, 1.0)};\n";
++    if (!rects) {
++        s += "    const uint corner = gl_VertexIndex % 3u;\n"
++             "    const main0_out w = v[corner];\n"
++             "    const float2 ij = ij3[corner];\n";
++    } else {
++        s += "    float2 p[3];\n"
++             "    for (uint i = 0; i < 3u; i++) {\n"
++             "        p[i] = v[i]." + pos.name + ".xy;\n"
++             "    }\n"
++             "    // The corner shares x with one neighbour and y with the other.\n"
++             "    bool corner[3];\n"
++             "    for (uint i = 0; i < 3u; i++) {\n"
++             "        const bool2 next = p[i] == p[(i + 1u) % 3u];\n"
++             "        const bool2 prev = p[(i + 2u) % 3u] == p[i];\n"
++             "        corner[i] = (next.x && prev.y) || (next.y && prev.x);\n"
++             "    }\n"
++             "    const uint c = corner[1] ? 1u : (corner[2] ? 2u : 0u);\n"
++             "    // Triangles (q0, q1, q2) and (q3, q2, q1) as in gcn_shader_rectlist_msl\n"
++             "    const uint order[6] = {0u, 1u, 2u, 3u, 2u, 1u};\n"
++             "    const uint q = order[gl_VertexIndex % 6u];\n"
++             "    main0_out w;\n"
++             "    float2 ij;\n"
++             "    if (q < 3u) {\n"
++             "        w = v[(c + q) % 3u];\n"
++             "        ij = ij3[(c + q) % 3u];\n"
++             "    } else {\n"
++             "        const uint a = (c + 1u) % 3u;\n"
++             "        const uint b = (c + 2u) % 3u;\n";
++        for (const Member& m : members) {
++            if (m.array) {
++                s += "        for (uint j = 0; j < " + std::to_string(m.array) + "u; j++) {\n";
++                s += "            w." + m.name + "[j] = v[a]." + m.name + "[j] + v[b]." + m.name + "[j] - v[c]." +
++                     m.name + "[j];\n        }\n";
++            } else {
++                s += "        w." + m.name + " = v[a]." + m.name + " + v[b]." + m.name + " - v[c]." + m.name + ";\n";
++            }
++        }
++        s += "        ij = ij3[a] + ij3[b] - ij3[c];\n"
++             "    }\n";
++    }
++    s += "    spvTriOut out = {};\n";
+     s += body;
+     s += "    return out;\n}\n";
+     return s;
+@@ -280,9 +327,11 @@ void SetErr(char* err, size_t err_size, const std::string& msg) {
+ 
+ namespace {
+ 
+-// The capture variant of vs and its expansion vertex shader: RectList (pv_mask, bary_mask unused)
+-// or triangles with per-vertex parameters.
+-gcn_status ExpansionMsl(const gcn_shader* vs, const gcn_msl_options* opt, bool triangles, uint64_t pv_mask,
++enum class Expansion { Rects, Triangles, RectParams };
++
++// The capture variant of vs and its expansion vertex shader: RectList (pv_mask, bary_mask unused),
++// or triangles or rectangles with per-vertex parameters.
++gcn_status ExpansionMsl(const gcn_shader* vs, const gcn_msl_options* opt, Expansion kind, uint64_t pv_mask,
+                         uint32_t bary_mask, gcn_rectlist_msl* out, char* err, size_t err_size) {
+     if (!vs || !out) {
+         SetErr(err, err_size, "invalid arguments");
+@@ -337,8 +386,9 @@ gcn_status ExpansionMsl(const gcn_shader* vs, const gcn_msl_options* opt, bool t
+         return GCN_ERR_MSL;
+     }
+     out->capture_msl = Dup(capture);
+-    out->expand_msl = Dup(triangles ? TriangleMsl(members, stride, pv_mask, bary_mask)
+-                                    : ExpandMsl(body, members, *pos, stride));
++    out->expand_msl = Dup(kind == Expansion::Rects
++                              ? ExpandMsl(body, members, *pos, stride)
++                              : ParamsMsl(members, *pos, stride, pv_mask, bary_mask, kind == Expansion::RectParams));
+     out->vertex_stride = stride;
+     out->capture_buffer = slots.output_buffer;
+     out->params_buffer = slots.params_buffer;
+@@ -349,13 +399,21 @@ gcn_status ExpansionMsl(const gcn_shader* vs, const gcn_msl_options* opt, bool t
+ 
+ GCN_API gcn_status gcn_shader_rectlist_msl(const gcn_shader* vs, const gcn_msl_options* opt,
+                                            gcn_rectlist_msl* out, char* err, size_t err_size) {
+-    return ExpansionMsl(vs, opt, false, 0, 0, out, err, err_size);
++    return ExpansionMsl(vs, opt, Expansion::Rects, 0, 0, out, err, err_size);
+ }
+ 
+ GCN_API gcn_status gcn_shader_vertex_params_msl(const gcn_shader* vs, const gcn_msl_options* opt,
+                                                 uint64_t vertex_param_locations, uint32_t barycentric_inputs,
+                                                 gcn_rectlist_msl* out, char* err, size_t err_size) {
+-    return ExpansionMsl(vs, opt, true, vertex_param_locations, barycentric_inputs, out, err, err_size);
++    return ExpansionMsl(vs, opt, Expansion::Triangles, vertex_param_locations, barycentric_inputs, out, err,
++                        err_size);
++}
++
++GCN_API gcn_status gcn_shader_rect_vertex_params_msl(const gcn_shader* vs, const gcn_msl_options* opt,
++                                                     uint64_t vertex_param_locations, uint32_t barycentric_inputs,
++                                                     gcn_rectlist_msl* out, char* err, size_t err_size) {
++    return ExpansionMsl(vs, opt, Expansion::RectParams, vertex_param_locations, barycentric_inputs, out, err,
++                        err_size);
+ }
+ 
+ GCN_API void gcn_rectlist_msl_free(gcn_rectlist_msl* m) {
+diff --git a/3rdparty/gcn-recompiler/src/api/gcn_shader_cache.cpp b/3rdparty/gcn-recompiler/src/api/gcn_shader_cache.cpp
+index f781d85..091a263 100644
+--- a/3rdparty/gcn-recompiler/src/api/gcn_shader_cache.cpp
++++ b/3rdparty/gcn-recompiler/src/api/gcn_shader_cache.cpp
+@@ -31,7 +31,7 @@ namespace {
+ constexpr u32 kMagic = 0x534E4347; // "GCNS"
+ // Bump when the serialized layout below changes without a source change elsewhere.
+ #define GCN_SHADER_CACHE_FORMAT "4"
+-constexpr u32 kFormatVersion = 21; // 2: Info::uses_guest_memory, 3: Info::null_image_reads,
++constexpr u32 kFormatVersion = 26; // 2: Info::uses_guest_memory, 3: Info::null_image_reads,
+                                    // 4: Info::zeroed_write_lanes,
+                                    // 5: Info::unpredicated_wave_regions / per_subgroup_lane_ops,
+                                    // 6: Info::per_lane_ends (u4-graphics) or Info::image_tables,
+@@ -58,6 +58,11 @@ constexpr u32 kFormatVersion = 21; // 2: Info::uses_guest_memory, 3: Info::null_
+                                    //     Info::srt_base_size / srt_base_flat_dw / image_sharps
+                                    // 21: ImageSpecialization::is_fmask / variant_miss,
+                                    //     ImageResource::variant_subkeys, Info::variant_keys_seen
++                                   // 22: Profile::supports_native_barycentrics
++                                   // 23: vertex shaders compute their lane at entry
++                                   // 24: vertex InverseBallot without SubgroupLocalInvocationId
++                                   // 25: add_tid_enable buffers outside compute
++                                   // 26: vertex functions use a fixed subgroup size of 32
+ constexpr char kCacheId[] = GCN_BUILD_ID "-f" GCN_SHADER_CACHE_FORMAT;
+ 
+ // Tripwires: a new member in one of these types must be added to Write()/Read() below.
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv.cpp b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv.cpp
+index 9133e2a..fab6a8e 100644
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv.cpp
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv.cpp
+@@ -152,6 +152,19 @@ Id TypeId(const EmitContext& ctx, IR::Type type) {
+     }
+ }
+ 
++// PS4Recomp: Metal vertex functions have no [[thread_index_in_simdgroup]] (SPIRV-Cross refuses
++// SubgroupLocalInvocationId there), but SIMD-group functions work. At entry every invocation of
++// the subgroup executes, so the exclusive sum of 1 over the subgroup is its lane; computed in
++// the entry block, it dominates every use.
++void VertexLaneIdAtEntry(EmitContext& ctx) {
++    if (ctx.sw_stage == SwStage::Vertex && ctx.info.uses_lane_id) {
++        ctx.vertex_lane_id = ctx.OpGroupNonUniformIAdd(
++            ctx.U32[1], ctx.ConstU32(static_cast<u32>(spv::Scope::Subgroup)),
++            spv::GroupOperation::ExclusiveScan, ctx.ConstU32(1U));
++        ctx.Name(ctx.vertex_lane_id, "vertex_lane_id");
++    }
++}
++
+ void Traverse(EmitContext& ctx, const IR::Program& program) {
+     IR::Block* current_block{};
+     for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
+@@ -161,8 +174,12 @@ void Traverse(EmitContext& ctx, const IR::Program& program) {
+             if (current_block) {
+                 ctx.OpBranch(label);
+             }
++            const bool entry = current_block == nullptr;
+             current_block = node.data.block;
+             ctx.AddLabel(label);
++            if (entry) {
++                VertexLaneIdAtEntry(ctx);
++            }
+             for (IR::Inst& inst : node.data.block->Instructions()) {
+                 EmitInst(ctx, &inst);
+             }
+@@ -297,6 +314,9 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
+     }
+     if (info.uses_lane_id) {
+         ctx.AddCapability(spv::Capability::GroupNonUniform);
++        if (info.sw_stage == SwStage::Vertex) { // VertexLaneIdAtEntry
++            ctx.AddCapability(spv::Capability::GroupNonUniformArithmetic);
++        }
+     }
+     if (info.uses_group_quad) {
+         ctx.AddCapability(spv::Capability::GroupNonUniformQuad);
+@@ -332,6 +352,13 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
+             ctx.AddExtension("SPV_KHR_fragment_shader_barycentric");
+             ctx.AddCapability(spv::Capability::FragmentBarycentricKHR);
+             ctx.AddCapability(spv::Capability::InterpolationFunction);
++        } else if ((info.loads.GetAny(IR::Attribute::BaryCoordSmooth) &&
++                    IsNativeBarycentric(profile, IR::Attribute::BaryCoordSmooth)) ||
++                   (info.loads.GetAny(IR::Attribute::BaryCoordNoPersp) &&
++                    IsNativeBarycentric(profile, IR::Attribute::BaryCoordNoPersp))) {
++            // PS4Recomp: supports_native_barycentrics
++            ctx.AddExtension("SPV_KHR_fragment_shader_barycentric");
++            ctx.AddCapability(spv::Capability::FragmentBarycentricKHR);
+         }
+         if (info.loads.Get(IR::Attribute::SampleIndex) ||
+             runtime_info.hw.fs.addr_flags.linear_sample_ena ||
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+index 79b18b3..3314017 100644
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+@@ -107,11 +107,13 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
+         }();
+         return param.is_integer ? ctx.OpBitcast(ctx.F32[1], value) : value;
+     }
++    // KHR barycentrics are the weights of vertices 0, 1, 2; GCN's I and J those of 1 and 2
+     if (IR::IsBarycentricCoord(attr) && attr != IR::Attribute::BaryCoordPullModel &&
+-        ctx.profile.supports_fragment_shader_barycentric) {
++        (ctx.profile.supports_fragment_shader_barycentric || IsNativeBarycentric(ctx.profile, attr))) {
+         ++comp;
+     }
+-    if (IR::IsBarycentricCoord(attr) && ctx.profile.supports_expanded_vertex_params) {
++    if (IR::IsBarycentricCoord(attr) && ctx.profile.supports_expanded_vertex_params &&
++        !IsNativeBarycentric(ctx.profile, attr)) {
+         // PS4Recomp: I/J from the expansion vertex shader (DefineInputs)
+         const BaryInput q = [&] {
+             switch (attr) {
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_warp.cpp b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_warp.cpp
+index ab7b252..f0ad4c9 100644
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_warp.cpp
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_warp.cpp
+@@ -15,6 +15,9 @@ Id EmitWarpId(EmitContext& ctx) {
+ }
+ 
+ Id EmitLaneId(EmitContext& ctx) {
++    if (Sirit::ValidId(ctx.vertex_lane_id)) {
++        return ctx.vertex_lane_id; // PS4Recomp: VertexLaneIdAtEntry
++    }
+     return ctx.OpLoad(ctx.U32[1], ctx.subgroup_local_invocation_id);
+ }
+ 
+@@ -64,6 +67,20 @@ Id EmitBallotFindLsb(EmitContext& ctx, Id mask) {
+ }
+ 
+ Id EmitInverseBallot(EmitContext& ctx, Id mask) {
++    if (Sirit::ValidId(ctx.vertex_lane_id)) {
++        // PS4Recomp: SPIRV-Cross lowers OpGroupNonUniformInverseBallot through the
++        // SubgroupLocalInvocationId builtin, which Metal vertex functions lack: test the bit of
++        // the lane computed at entry (VertexLaneIdAtEntry) instead.
++        const Id lane{ctx.vertex_lane_id};
++        const Id halves{ctx.OpBitcast(ctx.U32[2], mask)};
++        const Id high{ctx.OpUGreaterThanEqual(ctx.U1[1], lane, ctx.ConstU32(32U))};
++        const Id word{ctx.OpSelect(ctx.U32[1], high, ctx.OpCompositeExtract(ctx.U32[1], halves, 1U),
++                                   ctx.OpCompositeExtract(ctx.U32[1], halves, 0U))};
++        const Id bit{ctx.OpBitFieldUExtract(ctx.U32[1], word,
++                                            ctx.OpBitwiseAnd(ctx.U32[1], lane, ctx.ConstU32(31U)),
++                                            ctx.ConstU32(1U))};
++        return ctx.OpINotEqual(ctx.U1[1], bit, ctx.u32_zero_value);
++    }
+     const Id value{ctx.OpCompositeConstruct(ctx.U32[4], ctx.OpBitcast(ctx.U32[2], mask),
+                                             ctx.u32_zero_value, ctx.u32_zero_value)};
+     return ctx.OpGroupNonUniformInverseBallot(ctx.U1[1], SubgroupScope(ctx), value);
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index 7308bf0..f7207d9 100644
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -366,12 +366,11 @@ void EmitContext::DefineWorkgroupIndex() {
+ }
+ 
+ void EmitContext::DefineInputs() {
+-    if (info.uses_lane_id) {
++    // PS4Recomp: vertex shaders compute their lane at entry instead (VertexLaneIdAtEntry)
++    if (info.uses_lane_id && sw_stage != SwStage::Vertex) {
+         subgroup_local_invocation_id = DefineVariable(
+             U32[1], spv::BuiltIn::SubgroupLocalInvocationId, spv::StorageClass::Input);
+-        if (sw_stage != SwStage::Vertex) {
+-            Decorate(subgroup_local_invocation_id, spv::Decoration::Flat);
+-        }
++        Decorate(subgroup_local_invocation_id, spv::Decoration::Flat);
+     }
+     if (info.loads.GetAny(IR::Attribute::SubgroupLtMask)) {
+         subgroup_lt_mask =
+@@ -450,8 +449,9 @@ void EmitContext::DefineInputs() {
+             }};
+             for (const auto& [attr, q] : kBary) {
+                 const u32 qi = static_cast<u32>(q);
+-                if (!info.loads.GetAny(attr) || ValidId(bary_ij[qi])) {
+-                    continue;
++                if (!info.loads.GetAny(attr) || ValidId(bary_ij[qi]) ||
++                    IsNativeBarycentric(profile, attr)) {
++                    continue; // native: BaryCoordKHR / BaryCoordNoPerspKHR below
+                 }
+                 const Id id = Name(DefineInput(F32[2], BaryInputLocation + qi), fmt::format("fs_bary{}", qi));
+                 if (q == BaryInput::NoPersp || q == BaryInput::NoPerspCentroid ||
+@@ -470,7 +470,9 @@ void EmitContext::DefineInputs() {
+             if (profile.supports_amd_shader_explicit_vertex_parameter) {
+                 bary_coord_smooth = DefineVariable(F32[2], spv::BuiltIn::BaryCoordSmoothAMD,
+                                                    spv::StorageClass::Input);
+-            } else if (profile.supports_fragment_shader_barycentric && !ValidId(bary_coord)) {
++            } else if ((profile.supports_fragment_shader_barycentric ||
++                        IsNativeBarycentric(profile, IR::Attribute::BaryCoordSmooth)) &&
++                       !ValidId(bary_coord)) {
+                 bary_coord =
+                     DefineVariable(F32[3], spv::BuiltIn::BaryCoordKHR, spv::StorageClass::Input);
+             }
+@@ -514,7 +516,8 @@ void EmitContext::DefineInputs() {
+             if (profile.supports_amd_shader_explicit_vertex_parameter) {
+                 bary_coord_nopersp = DefineVariable(F32[2], spv::BuiltIn::BaryCoordNoPerspAMD,
+                                                     spv::StorageClass::Input);
+-            } else if (profile.supports_fragment_shader_barycentric) {
++            } else if (profile.supports_fragment_shader_barycentric ||
++                       IsNativeBarycentric(profile, IR::Attribute::BaryCoordNoPersp)) {
+                 bary_coord_nopersp = DefineVariable(F32[3], spv::BuiltIn::BaryCoordNoPerspKHR,
+                                                     spv::StorageClass::Input);
+             }
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.h b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+index 6290ccf..783c4b0 100644
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.h
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+@@ -14,6 +14,14 @@
+ 
+ namespace Shader::Backend::SPIRV {
+ 
++// PS4Recomp: Profile::supports_native_barycentrics. The center I/J that come from
++// BaryCoordKHR / BaryCoordNoPerspKHR instead of the expansion vertex shader.
++inline bool IsNativeBarycentric(const Profile& profile, IR::Attribute attr) {
++    return profile.supports_native_barycentrics && profile.supports_expanded_vertex_params &&
++           !profile.supports_amd_shader_explicit_vertex_parameter &&
++           (attr == IR::Attribute::BaryCoordSmooth || attr == IR::Attribute::BaryCoordNoPersp);
++}
++
+ using Sirit::Id;
+ 
+ struct VectorIds {
+@@ -411,6 +419,9 @@ public:
+     Id local_invocation_index{};
+     Id invocation_id{};
+     Id subgroup_local_invocation_id{};
++    // PS4Recomp: the lane of a vertex shader, computed at entry (VertexLaneIdAtEntry): Metal
++    // vertex functions have no [[thread_index_in_simdgroup]]
++    Id vertex_lane_id{};
+     Id subgroup_lt_mask{};
+     Id image_u32{};
+     Id image_f32{};
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/resource_patching_pass.cpp b/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
+index 6f18066..40d12d7 100644
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
+@@ -2323,12 +2323,10 @@ IR::U32 CalculateBufferAddress(IR::IREmitter& ir, const IR::Inst& inst, const In
+         index = ir.IAdd(index, vgpr_index);
+     }
+     if (buffer.add_tid_enable) {
+-        ASSERT_MSG(info.sw_stage == SwStage::Compute,
+-                   "Thread ID buffer addressing is not supported outside of compute (V# base {:#x} "
+-                   "stride {} num_records {:#x} dword3 {:#010x}).",
+-                   u64(buffer.base_address), buffer.GetStride(), buffer.num_records,
+-                   reinterpret_cast<const u32*>(&buffer)[3]);
+-        const IR::U32 thread_id{ComputeWaveLane(ir)};
++        // PS4Recomp: thread_id[5:0] is the GCN lane. Compute: the workgroup-local index modulo
++        // 64 (a wave64 may run as two subgroups). Graphics stages: the subgroup lane, as
++        // Translator::Lane64 (vertex shaders compute it at entry, VertexLaneIdAtEntry).
++        const IR::U32 thread_id{info.sw_stage == SwStage::Compute ? ComputeWaveLane(ir) : ir.LaneId()};
+         index = ir.IAdd(index, thread_id);
+     }
+     // offset = (inst_offen ? vgpr_offset : 0) + inst_offset
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/profile.h b/3rdparty/gcn-recompiler/src/shader_recompiler/profile.h
+index 049c3f2..1539f5a 100644
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/profile.h
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/profile.h
+@@ -47,6 +47,10 @@ struct Profile {
+     // as plain inputs that an expansion vertex shader provides (gcn_shader_vertex_params_msl):
+     // flat inputs at locations L, L + 32, L + 64 and float2 inputs at 96 + qualifier.
+     bool supports_expanded_vertex_params{};
++    // PS4Recomp: with supports_expanded_vertex_params, the center I/J (BaryCoordSmooth,
++    // BaryCoordNoPersp) come from BaryCoordKHR / BaryCoordNoPerspKHR ([[barycentric_coord]])
++    // instead of the expansion vertex shader (gcn_profile::supports_native_barycentrics).
++    bool supports_native_barycentrics{};
+     bool supports_shader_subgroup_clock{};
+     bool has_broken_spirv_clamp{};
+     bool lower_left_origin_mode{};
+diff --git a/docs/gcn-recompiler-custom-patches.md b/docs/gcn-recompiler-custom-patches.md
+index 2a17166..cf93e77 100644
+--- a/docs/gcn-recompiler-custom-patches.md
++++ b/docs/gcn-recompiler-custom-patches.md
+@@ -501,3 +501,26 @@ Hogwarts Legacy binds 1x1 RGBA8 T#s to depth-compare instructions. No authoritat
+ - **Trade-off**: A dispatch on the fallback reads zeros from a slot whose T# it may really read (a light texture), until its own pipeline is ready. The user chose this over the waits on 2026-12-02. Only compute dispatches do it. A draw whose shader is compiling is skipped, as before.
+ - **Test**: `gcn_test --selftest` (`selftest_ps_image_variants`): a 3D T# and a 2D sRGB T# fit the 2D+cube permutation with one slot unbound and its variant bindings zero; a 2D T# reports no miss. Game, 170 s to the intro cutscene: cold run 13.0 s of long frames (was 28.2 s), lighting-kernel waits 4 / 2.6 s (was 11 / 13.8 s). Warm run 2.4 s of long frames, none over 1 s, no kernel waits (was about 14 s). The fallback ran 17 times cold and 2 times warm. Skip reasons unchanged; no visible defect in the run's screenshots.
+ - **Limits**: The 4 remaining cold waits are kernels with no built permutation to fall back to. Searching for a fallback builds the flattened data once per built permutation of the program, only while the new permutation's pipeline is not ready.
++
++### 6.32 Native center barycentrics; RectList expansion with per-vertex parameters
++
++- **Files**: `include/gcn_recompiler.h` (`gcn_profile::supports_native_barycentrics`, `gcn_shader_rect_vertex_params_msl`), `shader_recompiler/profile.h`, `api/gcn_recompiler.cpp` (profile mapping, `barycentric_inputs`), `shader_recompiler/backend/spirv/spirv_emit_context.h` (`IsNativeBarycentric`), `spirv_emit_context.cpp`, `emit_spirv_context_get_set.cpp`, `emit_spirv.cpp`, `api/gcn_rectlist.cpp` (`ParamsMsl`, `Expansion`), `api/gcn_shader_cache.cpp` (format 22). Renderer: `ps4_gnm_draw.mm` (`VertexParamShaders`, `ps4draw::Init`).
++- **Change**:
++  - `supports_native_barycentrics` (with `supports_expanded_vertex_params`): a PS's center I/J, `BaryCoordSmooth` and `BaryCoordNoPersp`, load from `BaryCoordKHR` / `BaryCoordNoPerspKHR` (MSL `[[barycentric_coord]]`, components 1 and 2), and are left out of `gcn_shader_info.barycentric_inputs`. Centroid, sample and pull-model I/J still come from the expansion inputs. The renderer sets it from `MTLDevice.supportsShaderBarycentricCoordinates`.
++  - `gcn_shader_rect_vertex_params_msl`: the RectList counterpart of `gcn_shader_vertex_params_msl`. Six vertices per rectangle as `gcn_shader_rectlist_msl` (same corner rule, fourth vertex `a + b - corner` for every output). Each vertex carries the parameters of the rectangle's three vertices in draw order, and I/J relative to them: (0,0), (1,0), (0,1) at those vertices, `ij[a] + ij[b] - ij[corner]` at the fourth, so I/J extrapolate the same way the outputs do. The triangle generator and this one share `ParamsMsl`.
++- **Rationale**: The renderer's `ps4_gnm_draw.mm` called both, but they were missing from the published gcn-recompiler (local work lost with a disk). Without native barycentrics, every draw whose PS reads only the center I/J goes through the capture + expansion passes.
++- **Limits**: A RectList draw whose PS reads native I/J is still expanded to two triangles, and `[[barycentric_coord]]` is then relative to each triangle, not to the rectangle's three vertices. Metal's barycentric order is taken to match the primitive's vertex order, as GCN's I/J (weights of vertices 1 and 2).
++- **Test**: The library builds; the Watch Dogs (CUSA00021) runtime builds and links against it. With 6.33 and 6.34, a 120 s cold-cache run on an Apple M4 (Metal 4) compiles every shader (0 recompiler failures, 0 Metal rejections); the only skipped draws wait for a pending compile.
++
++### 6.33 Lane index in vertex shaders
++
++- **Files**: `backend/spirv/emit_spirv.cpp` (`VertexLaneIdAtEntry`, capability), `spirv_emit_context.h` / `.cpp` (`vertex_lane_id`), `emit_spirv_warp.cpp` (`EmitLaneId`, `EmitInverseBallot`), `api/gcn_msl.cpp` (`fixed_subgroup_size`), `api/gcn_shader_cache.cpp` (formats 23, 24, 26).
++- **Change**: Metal vertex functions accept SIMD-group functions but not the `[[thread_index_in_simdgroup]]` or `[[thread_execution_width]]` inputs. A vertex shader that uses its lane computes it as the first instruction of its entry block, `OpGroupNonUniformIAdd ExclusiveScan 1` (MSL `simd_prefix_exclusive_sum(1u)`), instead of loading `SubgroupLocalInvocationId`. `InverseBallot` there tests the mask's bit at that lane instead of `OpGroupNonUniformInverseBallot`, which SPIRV-Cross lowers through the builtin. Plain vertex functions are converted with `fixed_subgroup_size = 32`, so `SubgroupSize` and the ballot lowerings that need it use a constant.
++- **Rationale**: Without these, SPIRV-Cross refused 11 Watch Dogs vertex shaders ("Subgroup builtins are not available in this type of function"), and Metal rejected one more ("invalid 'thread_execution_width' attribute ... in a vertex function"). Their draws were skipped: roads, ground and many building faces were missing.
++- **Limits**: The prefix sum is the lane only when every lane of the SIMD-group runs at entry with no gaps below it. A partial last SIMD-group of a draw has its inactive lanes at the top. The fixed size assumes 32-wide SIMD-groups (all Apple GPUs).
++
++### 6.34 Thread ID buffer addressing outside compute
++
++- **Files**: `ir/passes/resource_patching_pass.cpp` (`CalculateBufferAddress`), `api/gcn_shader_cache.cpp` (format 25).
++- **Change**: A V# with `add_tid_enable` in a graphics stage adds the subgroup lane (`LaneId`; 6.33 in vertex shaders) to the index, as `Translator::Lane64` does for graphics. Compute keeps the workgroup-local index modulo 64. This replaces an assertion.
++- **Rationale**: 5 Watch Dogs vertex shaders failed to translate on that assertion.
+diff --git a/pkg/emitter/asm_emitter.go b/pkg/emitter/asm_emitter.go
+index a1fe8a2..eb2c259 100644
+--- a/pkg/emitter/asm_emitter.go
++++ b/pkg/emitter/asm_emitter.go
+@@ -803,6 +803,7 @@ int main(int argc, char **argv) {
+     // guest starts; the dialog needs the application directory for the language list.
+     ps4_vfs_init(%s, %t);
+     ps4_host_settings_init();
++    ps4_kernel_time_start();
+     pthread_t guest_thread;
+     if (pthread_create(&guest_thread, &attr, guest_main, &args) != 0) {
+         fprintf(stderr, "[ps4-recomp] Failed to start guest thread\n");
+diff --git a/pkg/lifter/arm64_lifter_alu.go b/pkg/lifter/arm64_lifter_alu.go
+index 8719351..7ccf7f0 100644
+--- a/pkg/lifter/arm64_lifter_alu.go
++++ b/pkg/lifter/arm64_lifter_alu.go
+@@ -1691,12 +1691,14 @@ func (l *Arm64Lifter) liftMovbe(inst disasm.Instruction, nextPC uint64, lines []
+ 	return lines, nil
+ }
+ 
+-// guestTscFreq is the TSC frequency the guest sees: RECOMP_TSC_FREQ in
+-// pkg/runtime/core/recomp_context.h, which sceKernelGetTscFrequency reports and
+-// sceKernelReadTsc counts in (TestRdtscMatchesRuntimeTsc checks that they agree).
+-const guestTscFreq = 2130000000
+-
+-// liftRdtsc handles RDTSC (Read Time-Stamp Counter): the host counter scaled to guestTscFreq,
++// guestTscSymbol holds the TSC frequency the guest sees: recomp_tsc_freq in
++// pkg/runtime/modules/libkernel/ps4_kernel_time.c (RECOMP_TSC_FREQ), which
++// sceKernelGetTscFrequency reports and sceKernelReadTsc counts in. ps4_kernel_time_start sets it
++// by console mode (2.133 GHz Neo, 1.594 GHz base) before the guest starts: a fixed Neo rate made
++// base-mode games that time themselves by the TSC run fast (Watch Dogs: gameplay 1.33x).
++const guestTscSymbol = "_recomp_tsc_freq"
++
++// liftRdtsc handles RDTSC (Read Time-Stamp Counter): the host counter scaled to recomp_tsc_freq,
+ // floor(cntvct * F / cntfrq) as recomp_rdtsc computes it, without a 128-bit product:
+ // q*F + (r*F)/cntfrq with q, r = cntvct divmod cntfrq (r*F < cntfrq*F fits in 64 bits).
+ // cntfrq_el0 is never 0 on Apple silicon (24 MHz, set by the firmware), so the divisions are
+@@ -1707,7 +1709,8 @@ func (l *Arm64Lifter) liftRdtsc(lines []string) []string {
+ 	lines = append(lines, "    mrs x17, cntfrq_el0")
+ 	lines = append(lines, "    udiv x0, x16, x17")
+ 	lines = append(lines, "    msub x1, x0, x17, x16")
+-	lines = append(lines, loadImm64("x2", guestTscFreq)...)
++	lines = append(lines, "    adrp x2, "+guestTscSymbol+"@PAGE")
++	lines = append(lines, "    ldr x2, [x2, "+guestTscSymbol+"@PAGEOFF]")
+ 	lines = append(lines, "    mul x0, x0, x2")
+ 	lines = append(lines, "    mul x1, x1, x2")
+ 	lines = append(lines, "    udiv x1, x1, x17")
+diff --git a/pkg/lifter/arm64_rdtsc_test.go b/pkg/lifter/arm64_rdtsc_test.go
+index c2bdcce..74be993 100644
+--- a/pkg/lifter/arm64_rdtsc_test.go
++++ b/pkg/lifter/arm64_rdtsc_test.go
+@@ -6,7 +6,6 @@ import (
+ 	"path/filepath"
+ 	"regexp"
+ 	"runtime"
+-	"strconv"
+ 	"strings"
+ 	"testing"
+ )
+@@ -20,18 +19,14 @@ func TestRdtscMatchesRuntimeTsc(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	m := regexp.MustCompile(`#define RECOMP_TSC_FREQ (\d+)ULL`).FindSubmatch(hdr)
+-	if m == nil {
+-		t.Fatal("RECOMP_TSC_FREQ not found in recomp_context.h")
+-	}
+-	if f, _ := strconv.ParseUint(string(m[1]), 10, 64); f != guestTscFreq {
+-		t.Fatalf("guestTscFreq %d, RECOMP_TSC_FREQ %d", guestTscFreq, f)
++	if !regexp.MustCompile(`#define RECOMP_TSC_FREQ recomp_tsc_freq\b`).Match(hdr) {
++		t.Fatal("RECOMP_TSC_FREQ is not recomp_tsc_freq in recomp_context.h")
+ 	}
+ 	l := liftBlock(t, "0f31")[0] // rdtsc
+ 	requireInOrder(t, "rdtsc", l,
+ 		"mrs x16, cntvct_el0", "mrs x17, cntfrq_el0",
+ 		"udiv x0, x16, x17", "msub x1, x0, x17, x16",
+-		"movz x2, #0x3880, lsl #0", "movk x2, #0x7ef5, lsl #16",
++		"adrp x2, _recomp_tsc_freq@PAGE", "ldr x2, [x2, _recomp_tsc_freq@PAGEOFF]",
+ 		"mul x0, x0, x2", "mul x1, x1, x2", "udiv x1, x1, x17", "add x16, x0, x1",
+ 		"mov w19, w16", "lsr x16, x16, #32", "mov w22, w16")
+ 	forbid(t, "rdtsc", l, "msr nzcv...", "subs ...", "adds ...", "cmp ...")
+@@ -54,6 +49,7 @@ func TestRdtscMatchesRuntimeTsc(t *testing.T) {
+ #include <stdint.h>
+ #include <stdio.h>
+ #include "recomp_context.h"
++uint64_t recomp_tsc_freq = 1594000000ULL; // ps4_kernel_time.c sets it by console mode
+ uint64_t lifted_rdtsc(void);
+ int main(void) {
+     for (int i = 0; i < 100000; i++) {
+@@ -113,6 +109,7 @@ func TestRdtscLiftedArithmetic(t *testing.T) {
+ #include <stdint.h>
+ #include <stdio.h>
+ #include "recomp_context.h"
++uint64_t recomp_tsc_freq = 1594000000ULL; // ps4_kernel_time.c sets it by console mode
+ uint64_t rdtsc_probe(uint64_t val, uint64_t frq);
+ static int check(uint64_t val, uint64_t frq) {
+     uint64_t got = rdtsc_probe(val, frq);
+diff --git a/pkg/runtime/core/recomp_context.h b/pkg/runtime/core/recomp_context.h
+index 1f5a0df..215de06 100644
+--- a/pkg/runtime/core/recomp_context.h
++++ b/pkg/runtime/core/recomp_context.h
+@@ -429,10 +429,14 @@ static inline int16_t fpu_to_i16(double r) {
+   return (int16_t)r;
+ }
+ 
+-// Guest TSC frequency reported by sceKernelGetTscFrequency. The guest reads
+-// the TSC both through the RDTSC instruction and sceKernelReadTsc, so both must
+-// return the same counter in these units.
+-#define RECOMP_TSC_FREQ 2130000000ULL
++// Guest TSC frequency reported by sceKernelGetTscFrequency: the CPU clock of the console mode,
++// as in shadPS4 (2.133 GHz Neo, 1.594 GHz base; ps4_kernel_time.h). The guest reads the TSC both
++// through the RDTSC instruction (pkg/lifter liftRdtsc loads this variable) and sceKernelReadTsc,
++// so both return the same counter in these units. ps4_kernel_time_start sets it, before the
++// guest starts. A fixed Neo rate made base-mode games that assume a ~1.6 GHz counter run fast
++// (Watch Dogs keeps 1.6e9 ticks per second as its own timebase: gameplay 1.33x, audio ahead).
++extern uint64_t recomp_tsc_freq;
++#define RECOMP_TSC_FREQ recomp_tsc_freq
+ 
+ static inline uint64_t recomp_rdtsc(void) {
+ #if defined(__aarch64__)
+diff --git a/pkg/runtime/core/recomp_runtime.h b/pkg/runtime/core/recomp_runtime.h
+index 84984c7..481c854 100644
+--- a/pkg/runtime/core/recomp_runtime.h
++++ b/pkg/runtime/core/recomp_runtime.h
+@@ -135,6 +135,8 @@ int ps4_host_crashing(void);
+ void recomp_install_crash_handler(void);
+ // Startup settings (libSceSystemService/ps4_settings.m): resolved once before the guest starts.
+ void ps4_host_settings_init(void);
++// libkernel: the TSC rate of the console mode (after ps4_host_settings_init, before the guest)
++void ps4_kernel_time_start(void);
+ void ps4_stall_watchdog_note_present(void); // frame stall diagnostics (PS4_STALL_WATCHDOG)
+ void ps4_stall_watchdog_arm(void);          // starts it at sceVideoOutOpen: the stall counts from the open
+ int ps4_host_setting_pro_mode(void);
+diff --git a/pkg/runtime/modules/libSceAjm/ps4_ajm.c b/pkg/runtime/modules/libSceAjm/ps4_ajm.c
+index 3f8e607..861af37 100644
+--- a/pkg/runtime/modules/libSceAjm/ps4_ajm.c
++++ b/pkg/runtime/modules/libSceAjm/ps4_ajm.c
+@@ -787,6 +787,25 @@ static int32_t process_single_job(AjmParsedJob *job) {
+             }
+         }
+     }
++    {
++        static int s_trace = -1;
++        if (s_trace < 0) { const char *e = getenv("PS4_AJM_TRACE"); s_trace = e ? atoi(e) : 0; }
++        if (s_trace > 0) {
++            static int s_lines = 0;
++            if (s_lines < 6000) {
++                s_lines++;
++                fprintf(stderr,
++                        "[AJM-T] inst=%x job=%u flags=%016llx run=%x ctrl=%x sb=%x in=%zu used=%d outs=%u out=%zu wrote=%llu "
++                        "frames=%u gap total=%u skip=%u init_total=%u fmt=%d ch=%d res=%x\n",
++                        job->instance_id, inst->stats.jobs, (unsigned long long)job->flags, run_flags, control_flags,
++                        sideband_flags, (size_t)job->input_size, p_stream ? p_stream->input_consumed : -1,
++                        job->num_outputs, (size_t)(job->num_outputs ? job->output_sizes[0] : 0),
++                        (unsigned long long)samples_run, frames_run, inst->gapless.current.total_samples,
++                        inst->gapless.current.skip_samples, inst->gapless.init.total_samples, (int)inst->format,
++                        inst->at9_info.channels, result_code);
++            }
++        }
++    }
+     inst->stats.jobs++;
+     inst->stats.frames_decoded += frames_run;
+     inst->stats.samples_out += samples_run;
+diff --git a/pkg/runtime/modules/libSceErrorDialog/ps4_error_dialog.c b/pkg/runtime/modules/libSceErrorDialog/ps4_error_dialog.c
+index 183ade3..3a4511b 100644
+--- a/pkg/runtime/modules/libSceErrorDialog/ps4_error_dialog.c
++++ b/pkg/runtime/modules/libSceErrorDialog/ps4_error_dialog.c
+@@ -64,8 +64,12 @@ int32_t sceErrorDialogOpen(const OrbisErrorDialogParam *param) {
+     g_status = ERROR_DIALOG_STATUS_RUNNING;
+     pthread_mutex_unlock(&g_mu);
+ 
+-    fprintf(stderr, "[ps4-error-dialog] error code 0x%08X\n", (uint32_t)param->errorCode);
+-    if (!ps4_error_dialog_ui_show(serial, message)) ps4_error_dialog_finish(serial);
++    // 0x80550006 (SCE_NP_ERROR_SIGNED_OUT): there is no PSN account here, so the game reports
++    // it at every launch. Nothing can fix it, so it is finished at once, as if OK was clicked.
++    const bool quiet = (uint32_t)param->errorCode == 0x80550006u;
++    fprintf(stderr, "[ps4-error-dialog] error code 0x%08X%s\n", (uint32_t)param->errorCode,
++            quiet ? " (PSN signed out: not shown)" : "");
++    if (quiet || !ps4_error_dialog_ui_show(serial, message)) ps4_error_dialog_finish(serial);
+     return 0;
+ }
+ 
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
+index 82dcfd3..1e579c9 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
+@@ -20,6 +20,9 @@
+  *   PS4_GNM_MSL_DUMP=<dir>   write the generated MSL of every compiled shader
+  *   PS4_GNM_GPU_TIMEOUT=<ms> command buffer watchdog (default 4000)
+  *   PS4_GNM_NO_DEPTH_COMPANION_MERGE=1  retain conservative guest-range splits (A/B diagnosis)
++ *   PS4_GNM_NO_UNORM_STENCIL=1  ignore R8 unorm compute writes to stencil memory (A/B diagnosis)
++ *   PS4_GNM_AB_SKIP_PV=<file>  while <file> exists, skip draws whose PS reads per-vertex
++ *                            parameters (the pre-expansion behaviour; A/B performance diagnosis)
+  */
+ 
+ #import <Foundation/Foundation.h>
+@@ -48,6 +51,7 @@
+ #include <condition_variable>
+ #include <deque>
+ #include <mutex>
++#include <dlfcn.h>
+ #include <thread>
+ #include <string>
+ #include <unordered_map>
+@@ -1058,6 +1062,24 @@ void operator()(GnmBackend* b) const {
+ // queue (GnmCmdTarget::AsyncCompute), beside graphics as on GCN; the rest joins Main. Off: every
+ // GNM queue on the main command queue. Encoder state after Init.
+ bool g_async_compute = false;
++
++// Draws expanded by ps4_gnm_rectlist.h (capture + expansion) and the vertices they captured.
++static std::atomic<uint64_t> g_expand_draws{0}, g_expand_verts{0}, g_expand_rounds{0};
++
++// PS4_GNM_AB_SKIP_PV: whether the A/B file exists (checked at most every half second).
++static bool AbSkipPv() {
++    static const char* path = getenv("PS4_GNM_AB_SKIP_PV");
++    if (!path) return false;
++    static uint64_t next_ns = 0;
++    static bool on = false;
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++    if (now >= next_ns) {
++        struct stat st;
++        on = stat(path, &st) == 0;
++        next_ns = now + 500000000ull;
++    }
++    return on;
++}
+ // Why a compute-ring job ran on Main with asynchronous compute on (the counters' line).
+ enum class AsyncJoin : uint8_t { GuestMemory, Images, Preparation, WaitOther, WaitUnknown, MainHeld, GfxConsumed, Count };
+ const char* AsyncJoinName(AsyncJoin j) {
+@@ -2413,7 +2435,34 @@ bool OverlapsPendingWrite(uint64_t addr, uint64_t size, GpuWrite* hit = nullptr)
+ // =====================================================================================
+ void ResolveEqaaPass();
+ 
++// PS4_GNM_ENCODER_TIMES (debug): what ends render passes, by return address of EndEncoders,
++// printed with the pass splits as image offsets (`atos -o ps4_app -l 0x100000000 <0x100000000+off>`).
++static const bool g_pass_end_sites = getenv("PS4_GNM_ENCODER_TIMES") != nullptr;
++static std::mutex g_pass_end_mu;
++static std::unordered_map<uintptr_t, uint64_t> g_pass_end_counts;
++__attribute__((noinline)) static void NotePassEnd(uintptr_t ra) {
++    std::lock_guard<std::mutex> lk(g_pass_end_mu);
++    ++g_pass_end_counts[ra];
++}
++static void PrintPassEnds(double frames) {
++    std::vector<std::pair<uint64_t, uintptr_t>> v;
++    {
++        std::lock_guard<std::mutex> lk(g_pass_end_mu);
++        for (auto& [ra, n] : g_pass_end_counts) v.push_back({n, ra});
++        g_pass_end_counts.clear();
++    }
++    std::sort(v.rbegin(), v.rend());
++    for (size_t i = 0; i < v.size() && i < 10; ++i) {
++        Dl_info di{};
++        const uintptr_t base = dladdr((void*)v[i].second, &di) ? (uintptr_t)di.dli_fbase : 0;
++        fprintf(stderr, "[gnm-draw]   render pass ended %.1f per frame from +0x%lx (%s)\n", v[i].first / frames,
++                (unsigned long)(v[i].second - base), di.dli_sname ? di.dli_sname : "?");
++    }
++}
++
+ void EndEncoders() {
++    if (g_pass_end_sites && S.be->OpenEncoder() == GnmEncoder::Render)
++        NotePassEnd((uintptr_t)__builtin_return_address(0));
+     if (g_gms.chain_open && !g_gms.chain_closing) {
+         GmCloseChain(); // ends the encoders itself
+         return;
+@@ -4109,22 +4158,28 @@ void DropUnboundZExport(gcn_runtime_info& rt, const RenderState& rs) {
+ // parameters per vertex or the I/J barycentrics (gcn_shader_vertex_params_msl); made once per
+ // VS and set of PS inputs, compiled like RectListShaders'. nullptr (logged once) if the shader
+ // cannot be expanded; *pending while the libraries compile.
+-Shader::RectList* VertexParamShaders(Shader* vs, const Shader* ps, bool* pending) {
++// rects: the draw is a RectList, expanded as RectListShaders' rectangles with the parameters of each
++// rectangle's three vertices (gcn_shader_rect_vertex_params_msl; triangles false).
++Shader::RectList* VertexParamShaders(Shader* vs, const Shader* ps, bool* pending, bool rects = false) {
+     *pending = false;
+     const uint64_t pv = ps->info.vertex_param_locations;
+-    const uint32_t bary = ps->info.barycentric_inputs;
++    const uint32_t bary = ps->info.barycentric_inputs | (rects ? 0x80000000u : 0u); // key only
+     const uint64_t key = Fnv(&bary, sizeof(bary), pv);
+     auto [it, made] = vs->tris.try_emplace(key, nullptr);
+     if (made) {
+         gcn_rectlist_msl m{};
+         char err[512] = {0};
+-        if (gcn_shader_vertex_params_msl(vs->sh, &S.msl, pv, bary, &m, err, sizeof(err)) != GCN_OK) {
+-            RLog("pv-fail", "VS 0x%llx: no triangle expansion for PS 0x%llx: %s", (unsigned long long)vs->code_addr,
+-                 (unsigned long long)ps->code_addr, err);
++        const gcn_status st =
++            rects ? gcn_shader_rect_vertex_params_msl(vs->sh, &S.msl, pv, ps->info.barycentric_inputs, &m, err,
++                                                      sizeof(err))
++                  : gcn_shader_vertex_params_msl(vs->sh, &S.msl, pv, ps->info.barycentric_inputs, &m, err, sizeof(err));
++        if (st != GCN_OK) {
++            RLog("pv-fail", "VS 0x%llx: no %s expansion for PS 0x%llx: %s", (unsigned long long)vs->code_addr,
++                 rects ? "rectangle" : "triangle", (unsigned long long)ps->code_addr, err);
+             return nullptr;
+         }
+         auto* r = new Shader::RectList();
+-        r->triangles = true;
++        r->triangles = !rects;
+         r->vertex_stride = m.vertex_stride;
+         r->capture_slot = m.capture_buffer;
+         r->params_slot = m.params_buffer;
+@@ -4140,7 +4195,8 @@ void DropUnboundZExport(gcn_runtime_info& rt, const RenderState& rs) {
+         return nullptr;
+     }
+     if (r->failed.load(std::memory_order_relaxed)) {
+-        RLog("pv-fail", "VS 0x%llx: Metal rejected its triangle expansion", (unsigned long long)vs->code_addr);
++        RLog("pv-fail", "VS 0x%llx: Metal rejected its %s expansion", (unsigned long long)vs->code_addr,
++             r->triangles ? "triangle" : "rectangle");
+         return nullptr;
+     }
+     return r;
+@@ -5935,7 +5991,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
+                         bd.size_bytes, bd.stride, bb.is_written ? " written" : "");
+                 if (bd.stride == 32 && bd.size_bytes > 4096) TraceVertexStream(bd.base_address);
+                 static const bool dumpbufs = getenv("PS4_GNM_TRACE_BUFS") != nullptr;
+-                if (dumpbufs && bd.size_bytes <= 512) {
++                if (dumpbufs && bd.size_bytes <= 1024) {
+                     const uint32_t* w = (const uint32_t*)(S.ctx->mem_base + base);
+                     for (uint32_t k = 0; k < bd.size_bytes / 4; k += 8) {
+                         fprintf(stderr, "[gnm-trace]      %3u:", k);
+@@ -6112,6 +6168,43 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
+                     ib.is_storage ? "storage" : "sampled", ib.is_depth ? " depth" : "", (unsigned long long)img.address,
+                     img.raw_dfmt, img.raw_nfmt, img.width, img.height, (uint32_t)img.type, (uint32_t)img.tile_mode,
+                     tex ? "ok" : "nil");
++        // PS4_GNM_TRACE_TEX=<dir>: in traced work, write every mip level of each sampled BC1-3
++        // texture (once per address) as raw blocks: <dir>/tex_<addr>_<fmt>_m<level>_<w>x<h>.raw
++        static const char* trace_tex_dir = getenv("PS4_GNM_TRACE_TEX");
++        if (trace_tex_dir && tex && ShouldTrace() && !ib.is_storage && tex.textureType == MTLTextureType2D &&
++            (tex.pixelFormat == MTLPixelFormatBC1_RGBA || tex.pixelFormat == MTLPixelFormatBC1_RGBA_sRGB ||
++             tex.pixelFormat == MTLPixelFormatBC2_RGBA || tex.pixelFormat == MTLPixelFormatBC2_RGBA_sRGB ||
++             tex.pixelFormat == MTLPixelFormatBC3_RGBA || tex.pixelFormat == MTLPixelFormatBC3_RGBA_sRGB)) {
++            static std::unordered_set<uint64_t>& seen_tex = *new std::unordered_set<uint64_t>;
++            if (seen_tex.insert(img.address).second) {
++                fprintf(stderr, "[gnm-trace]      tex dump 0x%llx levels %lu (view base %u last %u) mtl %lu\n",
++                        (unsigned long long)img.address, (unsigned long)tex.mipmapLevelCount, img.base_level,
++                        img.last_level, (unsigned long)tex.pixelFormat);
++                static id<MTLCommandQueue> tq = [S.dev newCommandQueue];
++                const bool bc1 = tex.pixelFormat == MTLPixelFormatBC1_RGBA || tex.pixelFormat == MTLPixelFormatBC1_RGBA_sRGB;
++                for (NSUInteger m = 0; m < tex.mipmapLevelCount; ++m) {
++                    const NSUInteger w = std::max<NSUInteger>(1, tex.width >> m), h = std::max<NSUInteger>(1, tex.height >> m);
++                    const NSUInteger bw = (w + 3) / 4, bh = (h + 3) / 4, row = bw * (bc1 ? 8 : 16);
++                    id<MTLBuffer> buf = [S.dev newBufferWithLength:row * bh options:MTLResourceStorageModeShared];
++                    id<MTLCommandBuffer> cb = [tq commandBuffer];
++                    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++                    [bl copyFromTexture:tex sourceSlice:0 sourceLevel:m sourceOrigin:MTLOriginMake(0, 0, 0)
++                             sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:0
++                 destinationBytesPerRow:row destinationBytesPerImage:row * bh];
++                    [bl endEncoding];
++                    [cb commit];
++                    [cb waitUntilCompleted];
++                    char path[1024];
++                    snprintf(path, sizeof(path), "%s/tex_%llx_%u_m%lu_%lux%lu.raw", trace_tex_dir,
++                             (unsigned long long)img.address, img.raw_dfmt, (unsigned long)m, (unsigned long)w,
++                             (unsigned long)h);
++                    if (FILE* f = fopen(path, "wb")) {
++                        fwrite(buf.contents, 1, row * bh, f);
++                        fclose(f);
++                    }
++                }
++            }
++        }
+         if (ib.table != UINT32_MAX) NoteTableEntry(s, flat, i, tex != nil, table_counts ? &*table_counts : nullptr);
+         const MTLTextureType want = ShaderTextureType(ib);
+         for (uint32_t k = 0; k < nb; ++k) {
+@@ -6330,11 +6423,13 @@ void SyncStorageToStencil(uint64_t z_addr, id<MTLTexture> src) {
+     if (!dt || dt.sampleCount > 1 || dt.textureType != MTLTextureType2D || !HasStencil(dt.pixelFormat)) return;
+     static std::unordered_map<uint32_t, id<MTLRenderPipelineState>>& psos = *new std::unordered_map<uint32_t, id<MTLRenderPipelineState>>;
+     static __strong id<MTLDepthStencilState>& dss = *new __strong id<MTLDepthStencilState>(nil);
+-    __strong id<MTLRenderPipelineState>& pso = psos[(uint32_t)dt.pixelFormat];
++    const bool unorm = src.pixelFormat == MTLPixelFormatR8Unorm;
++    __strong id<MTLRenderPipelineState>& pso = psos[(uint32_t)dt.pixelFormat | (unorm ? 0x80000000u : 0u)];
+     if (!pso && S.util_lib) {
+         MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+         pd.vertexFunction = [S.util_lib newFunctionWithName:@"present_vs"];
+-        pd.fragmentFunction = [S.util_lib newFunctionWithName:@"stencil_from_color_fs"];
++        pd.fragmentFunction =
++            [S.util_lib newFunctionWithName:unorm ? @"stencil_from_unorm_fs" : @"stencil_from_color_fs"];
+         pd.depthAttachmentPixelFormat = dt.pixelFormat;
+         pd.stencilAttachmentPixelFormat = dt.pixelFormat;
+         NSError* err = nil;
+@@ -6364,7 +6459,10 @@ void SyncStorageToStencil(uint64_t z_addr, id<MTLTexture> src) {
+     pd.height = (uint32_t)std::min(dt.height, src.height);
+     FullscreenPass(*S.be, pd, pso, dss, src);
+     S.pending = true;
+-    BumpDepthVersion(dt);
++    // Only the stencil plane changed: a sample-count sibling must copy it (depth_last_write), but
++    // the R32F depth companion holds depth values only and stays current (bumping depth_version
++    // made every later depth-sampling draw copy the full depth surface and split its pass).
++    S.depth_last_write[(__bridge void*)dt] = ++S.depth_write_clock;
+     LogWork("storage -> stencil copy");
+ }
+ 
+@@ -6435,7 +6533,10 @@ void WriteLinearStores() {
+ 
+ void SyncStorageToDepth() {
+     for (auto& [addr, src] : S.storage_bound) {
+-        if (src.pixelFormat == MTLPixelFormatR8Uint && src.sampleCount == 1) {
++        // an 8-bit image over a stencil surface (uint, or unorm as Watch Dogs' clear dispatch stores it)
++        static const bool no_unorm = getenv("PS4_GNM_NO_UNORM_STENCIL") != nullptr; // A/B diagnosis
++        if ((src.pixelFormat == MTLPixelFormatR8Uint || (src.pixelFormat == MTLPixelFormatR8Unorm && !no_unorm)) &&
++            src.sampleCount == 1) {
+             if (auto sz = S.stencil_to_z.find(addr); sz != S.stencil_to_z.end()) SyncStorageToStencil(sz->second, src);
+             continue;
+         }
+@@ -7423,8 +7524,15 @@ bool StageHasAttachmentHazard(const PassKey& pass, const Shader* s, const std::v
+                 if (c != S.depth_comp.end() && v != S.depth_version.end() &&
+                     IndependentDepthCompanion(c->second.tex, c->second.version, v->second, pass.depth, pass.color))
+                     continue;
++                RLog("pass-hazard-depth", "image 0x%llx: depth companion %s (shader 0x%llx)",
++                     (unsigned long long)img.address,
++                     c == S.depth_comp.end() ? "missing" : (v == S.depth_version.end() || c->second.version != v->second) ? "stale" : "aliases an attachment",
++                     (unsigned long long)s->code_addr);
+             }
+         }
++        RLog("pass-hazard", "image 0x%llx (fmt %u/%u, %s%s) is an attachment of the pass (shader 0x%llx)",
++             (unsigned long long)img.address, img.dfmt, img.nfmt, s->imgs[i].is_depth ? "depth" : "color",
++             s->imgs[i].is_storage ? ", storage" : "", (unsigned long long)s->code_addr);
+         return true;
+     }
+     return false;
+@@ -7641,6 +7749,7 @@ void SetSampleLocs(PassKey& key, const Regs& regs, uint32_t samples, uint32_t aa
+     uint64_t color_diff = 0;
+     uint64_t dim_diff = 0;
+     uint64_t hazard = 0;
++    uint64_t hazard_same_rt = 0; // of hazard: the pass would have been kept without the hazard
+     uint64_t la_calls = 0;
+     uint64_t la_no_next = 0;
+     uint64_t la_added = 0;
+@@ -7677,6 +7786,9 @@ bool BeginPass(const PassKey& key, const ClearReq& clr, id<MTLTexture> const* ho
+             g_pass_splits.clr_any++;
+         } else if (key.has_hazard) {
+             g_pass_splits.hazard++;
++            PassKey same = key;
++            same.has_hazard = false;
++            if (S.pass.CanSubsume(same, allow_depth_omit)) g_pass_splits.hazard_same_rt++;
+         } else if (key.depth != S.pass.depth || key.depth_slice != S.pass.depth_slice) {
+             g_pass_splits.depth_diff++;
+         } else if (key.sample_locs != S.pass.sample_locs || (!key.depth && !S.pass.depth && (key.width != S.pass.width || key.height != S.pass.height))) {
+@@ -9256,6 +9368,32 @@ bool TriPrepBuffers() {
+     return true;
+ }
+ 
++// A direct RectList or per-vertex parameter draw whose captured vertices (per_instance_bytes for
++// each of inst instances) exceed kRectCaptureBytes: it captures and expands its instances in rounds
++// (*batch instances each) through the shared capture buffer, which ps4gnm_rect::Encode orders
++// like the indirect draws that use it. *batch stays 0 when the draw fits. False: skipped.
++bool RectCaptureRounds(const char* name, uint32_t vertices, uint32_t inst, uint64_t per_instance_bytes,
++                       uint32_t* batch, ps4gnm_rect::Buffers* b, size_t* off) {
++    *batch = 0;
++    if (per_instance_bytes * inst <= kRectCaptureBytes) return true;
++    if (per_instance_bytes > kRectCaptureBytes) {
++        RLog("rect-size", "%s: %u vertices need %llu bytes of capture per instance; skipped", name, vertices,
++             (unsigned long long)per_instance_bytes);
++        NoteSkip(SkipReason::RectSize);
++        return false;
++    }
++    if (!TriPrepBuffers()) {
++        NoteSkip(SkipReason::Arena);
++        return false;
++    }
++    *batch = (uint32_t)(kRectCaptureBytes / per_instance_bytes);
++    b->vertices = S.rect_capture;
++    *off = 0;
++    RLog("rect-rounds", "%s: %u vertices x %u instances captured in rounds of %u instances", name, vertices, inst,
++         *batch);
++    return true;
++}
++
+ ps4gnm_rect::Assembly TriAssembly(PrimitiveType prim) {
+     return prim == PrimitiveType::TriangleStrip ? ps4gnm_rect::Assembly::Strip
+            : prim == PrimitiveType::QuadList    ? ps4gnm_rect::Assembly::Quads
+@@ -9896,6 +10034,8 @@ void DumpTargets(uint64_t present_idx) {
+             S.trace_start = present_idx + 1;
+             S.trace_count = 1;
+         }
++        // PS4_PAD_CTL "framecapture": the next frame, as PS4_GNM_CAPTURE_FRAME=<next> would
++        if ((req & 8) && !cap::g_writer) cap::Setup(present_idx + 1, S.ctx->mem_size);
+     }
+     if (!dir || (present_idx != s_req_rt_present && (!env || strtoull(env, nullptr, 0) != present_idx))) return;
+     Commit();
+@@ -10305,6 +10445,9 @@ bool Init(GuestContext* ctx) {
+         gcn_profile_default_metal(&S.profile);
+         // per-vertex PS parameters through the triangle expansion (VertexParamShaders)
+         S.profile.supports_expanded_vertex_params = true;
++        // the center I/J from [[barycentric_coord]] (Apple7+): a PS that reads only those needs no
++        // expansion of its draws (RectList draws still expand, see gcn_profile)
++        S.profile.supports_native_barycentrics = S.dev.supportsShaderBarycentricCoordinates;
+         S.profile.needs_sampler_lod_bias = !SamplerAppliesLodBias(S.dev);
+         if (S.profile.needs_sampler_lod_bias)
+             fprintf(stderr, "[gnm-draw] the GPU ignores the sampler LOD bias: the shaders apply it\n");
+@@ -10425,12 +10568,35 @@ static bool CopyOverlapsOpenWrites(uint64_t lo, uint64_t hi) {
+     return false;
+ }
+ 
++namespace {
++bool OcclQueryBlock(uint64_t addr, uint64_t n);
++}
++void AfterGpuImpl(std::function<void()> fn, int queue);
++static std::atomic<uint64_t> g_occl_cpu_resets{0}; // query block fills done as fence actions (per period)
++
+ bool GpuDmaImpl(bool src_gds, bool src_fill, uint64_t src, uint32_t fill_value, bool dst_gds, uint64_t dst, uint32_t n,
+                 int queue, int ring) {
+     FlushPendingTess();
+     FlushDeferredHleCopies();
+     const AliasJob alias_job;
+     if (!S.enabled.load(std::memory_order_acquire) || S.hung || !S.gds || n == 0 || (n & 3) || (dst & 3) || (!src_fill && (src & 3))) return false;
++    // A fill of an occlusion query's result block (Gnm resets one before its begin event) goes
++    // where the query's own writes go: a fence action after the GPU, in order with the ZPASS_DONE
++    // counters (OcclEventDone), instead of a blit that ends the open render pass. Nothing on the
++    // GPU reads these blocks here (their counters only ever arrive after the GPU), so the only
++    // difference is that the zeroes, like the counters, land when the work before them completes.
++    if (src_fill && !dst_gds && queue == kQueueGfx && OcclQueryBlock(dst, n)) {
++        GuestContext* ctx = S.ctx;
++        const uint64_t a = dst;
++        const uint32_t bytes = n, v = fill_value;
++        AfterGpuImpl([ctx, a, bytes, v] {
++            if (!ctx || !ctx->mem_base || a >= ctx->mem_size || bytes > ctx->mem_size - a) return;
++            uint32_t* w = (uint32_t*)(ctx->mem_base + a);
++            for (uint32_t i = 0; i < bytes / 4; ++i) w[i] = v;
++        }, kQueueGfx);
++        g_occl_cpu_resets.fetch_add(1, std::memory_order_relaxed);
++        return true;
++    }
+     // Metal blits on macOS need 4-byte aligned offsets and sizes
+     id<MTLBuffer> db = nil, sb = nil;
+     uint64_t doff = 0, soff = 0;
+@@ -10494,6 +10660,9 @@ bool GpuDmaImpl(bool src_gds, bool src_fill, uint64_t src, uint32_t fill_value,
+                       !CopyOverlapsOpenWrites(dst_lo, dst_hi) &&
+                       (src_fill || !CopyOverlapsOpenWrites(src_lo, src_hi));
+     if (!reuse_copy) {
++        if (S.be->OpenEncoder() == GnmEncoder::Render)
++            RLog("dma-in-pass", "DMA %s 0x%llx -> %s0x%llx (%u bytes, fill 0x%x) ends a render pass", src_fill ? "fill" : src_gds ? "gds" : "copy",
++                 (unsigned long long)src, dst_gds ? "gds " : "", (unsigned long long)dst, n, fill_value);
+         EndEncoders();
+         EnsureCmd();
+         S.be->BeginCopies();
+@@ -10847,6 +11016,17 @@ void OcclEventFree(OcclEvent* e) {
+ };
+ OcclState g_occl; // encoder side
+ 
++// Begin addresses of the queries seen (their result blocks: backends * 16 bytes), encoder side.
++std::unordered_map<uint64_t, uint32_t>& OcclBlocks() {
++    static auto* m = new std::unordered_map<uint64_t, uint32_t>;
++    return *m;
++}
++constexpr size_t kOcclBlocksMax = 1u << 16;
++bool OcclQueryBlock(uint64_t addr, uint64_t n) {
++    auto it = OcclBlocks().find(addr);
++    return it != OcclBlocks().end() && n <= (uint64_t)it->second * 16;
++}
++
+ // The last game pass has ended (or is ending): its buffer goes back after the GPU.
+ void OcclPassEnded() {
+     OcclState& o = g_occl;
+@@ -10981,6 +11161,10 @@ void ZpassDoneImpl(uint64_t addr, uint32_t backends) {
+         }
+     }
+     if (!ended) {
++        if (OcclBlocks().size() < kOcclBlocksMax) {
++            uint32_t& b = OcclBlocks()[addr];
++            b = std::max(b, backends);
++        }
+         if (o.n_open < kOcclOpen) {
+             o.open[o.n_open++] = {addr, now};
+         } else {
+@@ -11814,10 +11998,17 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
+         // Apple10 GPUs has no access to the vertices of the primitive in a fragment shader.
+         r.tri = nullptr;
+         if (ps && (ps->info.vertex_param_locations || ps->info.barycentric_inputs)) {
++            if (AbSkipPv()) {
++                NoteSkip(SkipReason::VertexParams);
++                return true;
++            }
+             const PrimitiveType p = rs.raster.prim;
+-            if ((p != PrimitiveType::TriangleList && p != PrimitiveType::TriangleStrip &&
+-                 p != PrimitiveType::QuadList) ||
+-                (indirect && !TriIndirectAvailable())) {
++            // RectLists take the rectangle path (vs->rect was made above), with the parameters
++            // of each rectangle's vertices in its expansion; the condition is the one above.
++            const bool rects = p == PrimitiveType::RectList && (!indirect || (!args.indexed && RectIndirectAvailable()));
++            if (!rects && ((p != PrimitiveType::TriangleList && p != PrimitiveType::TriangleStrip &&
++                            p != PrimitiveType::QuadList) ||
++                           (indirect && !TriIndirectAvailable()))) {
+                 // shortcut: other primitives have no triangle expansion yet
+                 RLog("pv-skip", "%s skipped: PS 0x%llx reads parameters per vertex; no expansion of %s%s draws",
+                      args.name, (unsigned long long)ps_addr, indirect ? "indirect " : "", NameOf(p));
+@@ -11826,7 +12017,7 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
+             }
+             bool pending = false;
+             const Shader::RectList* tri = nullptr;
+-            while (!(tri = VertexParamShaders(vs, ps, &pending)) && pending && !rs.depth.bound) usleep(500);
++            while (!(tri = VertexParamShaders(vs, ps, &pending, rects)) && pending && !rs.depth.bound) usleep(500);
+             if (!tri) {
+                 if (pending) {
+                     NoteDrawPendingCompile();
+@@ -14211,6 +14402,7 @@ void DrawEncode(DrawRec& r) {
+         const uint32_t inst = std::max(1u, args.num_instances);
+         uint32_t rect_vertices = 0; // the vertices of the complete rectangles
+         uint32_t tri_first = 0, tri_slots = 0; // triangles: the captured vertex range's start, the expansion's vertices
++        uint32_t rect_batch = 0; // instances captured per round (ps4gnm_rect::Geometry::batch)
+         if (rect && rect->triangles && !indirect) { // indirect: EncodeTriangleIndirect
+             const uint8_t* src = nullptr;
+             if (indexed) {
+@@ -14234,14 +14426,11 @@ void DrawEncode(DrawRec& r) {
+             if (!tri_slots) return; // no complete triangle: nothing to draw
+             ((uint32_t*)pp)[0] = range; // captured vertices per instance
+             ((uint32_t*)pp)[1] = 0;     // the expansion reads the slots
+-            const uint64_t bytes = (uint64_t)range * inst * rect->vertex_stride;
+-            if (bytes > kRectCaptureBytes) {
+-                RLog("pv-size", "%s: %u vertices x %u instances need %llu bytes of capture; skipped", args.name, range,
+-                     inst, (unsigned long long)bytes);
+-                NoteSkip(SkipReason::RectSize);
+-                return;
+-            }
+-            if (!S.arena.Alloc(S.dev, (size_t)bytes, 16, &rect_bufs.vertices, &voff, &vp_)) {
++            // too large for one capture: capture and expand the instances in rounds
++            const uint64_t per_instance_bytes = (uint64_t)range * rect->vertex_stride;
++            if (!RectCaptureRounds(args.name, range, inst, per_instance_bytes, &rect_batch, &rect_bufs, &voff)) return;
++            const uint64_t bytes = per_instance_bytes * inst;
++            if (!rect_batch && !S.arena.Alloc(S.dev, (size_t)bytes, 16, &rect_bufs.vertices, &voff, &vp_)) {
+                 RLog("pv-arena", "%s: no arena memory for the %llu bytes of a triangle capture; skipped", args.name,
+                      (unsigned long long)bytes);
+                 NoteSkip(SkipReason::Arena);
+@@ -14282,14 +14471,10 @@ void DrawEncode(DrawRec& r) {
+             const uint32_t per_instance = ps4gnm_rect::BuildSlots(src, args.index_type == 1, n, (uint32_t*)sp);
+             ((uint32_t*)pp)[0] = per_instance;
+             ((uint32_t*)pp)[1] = 0; // the expansion reads the slots
+-            const uint64_t bytes = (uint64_t)per_instance * inst * rect->vertex_stride;
+-            if (bytes > kRectCaptureBytes) {
+-                RLog("rect-size", "%s: RectList of %u vertices x %u instances needs %llu bytes; skipped", args.name, n,
+-                     inst, (unsigned long long)bytes);
+-                NoteSkip(SkipReason::RectSize);
+-                return;
+-            }
+-            if (!S.arena.Alloc(S.dev, (size_t)bytes, 16, &rect_bufs.vertices, &voff, &vp_)) {
++            const uint64_t per_instance_bytes = (uint64_t)per_instance * rect->vertex_stride;
++            if (!RectCaptureRounds(args.name, per_instance, inst, per_instance_bytes, &rect_batch, &rect_bufs, &voff)) return;
++            const uint64_t bytes = per_instance_bytes * inst;
++            if (!rect_batch && !S.arena.Alloc(S.dev, (size_t)bytes, 16, &rect_bufs.vertices, &voff, &vp_)) {
+                 RLog("rect-arena", "%s: no arena memory for the %llu bytes of a RectList capture; skipped", args.name,
+                      (unsigned long long)bytes);
+                 NoteSkip(SkipReason::Arena);
+@@ -14466,6 +14651,7 @@ void DrawEncode(DrawRec& r) {
+             g.count = rect_vertices;
+             g.instances = inst;
+             g.base_instance = instance_offset;
++            g.batch = rect_batch;
+             g.vertex_start = vertex_offset;
+             g.base_vertex = (int32_t)vertex_offset;
+             g.index_buffer = indexed ? ib : nil;
+@@ -14478,6 +14664,10 @@ void DrawEncode(DrawRec& r) {
+                 g.expand_count = tri_slots;
+             }
+             ps4gnm_rect::Encode(*S.be, rect_capture, pso, g, rect_bufs);
++            g_expand_draws.fetch_add(1, std::memory_order_relaxed);
++            g_expand_verts.fetch_add((uint64_t)g.count * g.instances, std::memory_order_relaxed);
++            g_expand_rounds.fetch_add(g.batch && g.batch < g.instances ? (g.instances + g.batch - 1) / g.batch : 1,
++                                      std::memory_order_relaxed);
+             if (es) { // Encode bound these vertex buffers itself; the pipeline it leaves is pso
+                 for (uint32_t k : {0u, 1u, 2u, rect_bufs.capture_slot, rect_bufs.params_slot})
+                     es->buf[(int)Stage::Vertex][k].gen = 0;
+@@ -14519,8 +14709,20 @@ void DrawEncode(DrawRec& r) {
+                      (unsigned long)sc.x, (unsigned long)sc.y, (unsigned long)sc.width, (unsigned long)sc.height,
+                      clr.any() ? " CLEAR" : "", rs.raster.clip_disabled ? " clipdis" : "");
+         static const bool dump_draws = getenv("PS4_GNM_DUMP_DRAWS") != nullptr;
+-        static const uint64_t dump_rt = getenv("PS4_GNM_DUMP_DRAWS_RT") ? strtoull(getenv("PS4_GNM_DUMP_DRAWS_RT"), nullptr, 0) : 0;
+-        if (dump_draws && key.color[0] && (!dump_rt || dump_rt == rs.color[0].address)) {
++        // PS4_GNM_DUMP_DRAWS_RT: the color target 0 whose draws are dumped, as its address, or as
++        // <width>x<height>:<format>/<number type> (e.g. 1600x900:12/7), which also finds a target
++        // whose address differs between runs
++        static const char* dump_rt_env = getenv("PS4_GNM_DUMP_DRAWS_RT");
++        static const uint64_t dump_rt = dump_rt_env && !strchr(dump_rt_env, 'x') ? strtoull(dump_rt_env, nullptr, 0) : 0;
++        static unsigned dump_w = 0, dump_h = 0, dump_f = 0, dump_n = 0;
++        static const bool dump_by_shape = dump_rt_env && strchr(dump_rt_env, 'x') &&
++                                          sscanf(dump_rt_env, "%ux%u:%u/%u", &dump_w, &dump_h, &dump_f, &dump_n) == 4;
++        const bool dump_this =
++            dump_by_shape ? key.color[0] && (uint32_t)key.color[0].width == dump_w &&
++                                (uint32_t)key.color[0].height == dump_h && rs.color[0].raw_format == dump_f &&
++                                rs.color[0].raw_number_type == dump_n
++                          : !dump_rt || dump_rt == rs.color[0].address;
++        if (dump_draws && key.color[0] && dump_this) {
+             char what[64];
+             snprintf(what, sizeof(what), "ps%llx_rt%llx", (unsigned long long)ps_addr, (unsigned long long)rs.color[0].address);
+             DumpAfterWork(key.color[0], what);
+@@ -14539,10 +14741,14 @@ void DrawEncode(DrawRec& r) {
+             for (int i = 0; i < 8; ++i) {
+                 const ColorTarget& c = rs.color[i];
+                 if (!c.bound) continue;
+-                fprintf(stderr, "[gnm-trace]    MRT%d 0x%llx %ux%u s%u fmt %u/%u swap %u mask %x enabled %d ps_exports %d bound_tex %s blend %d\n",
++                fprintf(stderr, "[gnm-trace]    MRT%d 0x%llx %ux%u s%u fmt %u/%u swap %u mask %x enabled %d ps_exports %d bound_tex %s blend %d"
++                        " expfmt %u exswz %u%u%u%u mtl %u tex %u write 0x%x\n",
+                         i, (unsigned long long)c.address, c.pitch, c.height, c.num_samples, c.raw_format,
+                         c.raw_number_type, c.comp_swap, c.target_mask, c.enabled, (mrt_mask >> i) & 1,
+-                        key.color[i] ? "yes" : "no", rs.blend[i].enable);
++                        key.color[i] ? "yes" : "no", rs.blend[i].enable, c.export_format,
++                        (unsigned)c.export_swizzle[0], (unsigned)c.export_swizzle[1], (unsigned)c.export_swizzle[2],
++                        (unsigned)c.export_swizzle[3], c.mtl_format,
++                        key.color[i] ? (unsigned)key.color[i].pixelFormat : 0u, c.mtl_write_mask);
+             }
+         }
+     }
+@@ -16155,10 +16361,16 @@ void HeldFlipDone(void* arg, int shown) {
+                     (held - held0) / 300.0, (by_time - time0) / 300.0, (by_backlog - backlog0) / 300.0);
+             held0 = held, time0 = by_time, backlog0 = by_backlog;
+         }
+-        fprintf(stderr, "[gnm-draw] pass splits per frame: clr=%.1f, depth=%.1f, color_subset=%.1f, color_diff=%.1f, dim=%.1f, hazard=%.1f\n",
++        fprintf(stderr, "[gnm-draw] pass splits per frame: clr=%.1f, depth=%.1f, color_subset=%.1f, color_diff=%.1f, dim=%.1f, hazard=%.1f (same targets %.1f)\n",
+                 g_pass_splits.clr_any / 300.0, g_pass_splits.depth_diff / 300.0,
+                 g_pass_splits.color_subset / 300.0, g_pass_splits.color_diff / 300.0,
+-                g_pass_splits.dim_diff / 300.0, g_pass_splits.hazard / 300.0);
++                g_pass_splits.dim_diff / 300.0, g_pass_splits.hazard / 300.0, g_pass_splits.hazard_same_rt / 300.0);
++        fprintf(stderr, "[gnm-draw] expanded draws per frame: %.1f (%.1f capture rounds, %.0f vertices captured)%s\n",
++                g_expand_draws.exchange(0) / 300.0, g_expand_rounds.exchange(0) / 300.0,
++                g_expand_verts.exchange(0) / 300.0, AbSkipPv() ? " [A/B: per-vertex-param draws skipped]" : "");
++        fprintf(stderr, "[gnm-draw] occlusion query block resets after the GPU per frame: %.1f\n",
++                g_occl_cpu_resets.exchange(0) / 300.0);
++        if (g_pass_end_sites) PrintPassEnds(300.0);
+         fprintf(stderr, "[gnm-draw] lookahead per frame: calls=%.1f no_next=%.1f added=%.1f stop(nondraw=%.1f clr=%.1f pend=%.1f diff=%.1f sc=%.1f haz=%.1f)\n",
+                 g_pass_splits.la_calls / 300.0, g_pass_splits.la_no_next / 300.0, g_pass_splits.la_added / 300.0,
+                 g_pass_splits.la_stop_nondraw / 300.0, g_pass_splits.la_stop_clr / 300.0,
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_pipeline_archive.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_pipeline_archive.mm
+index 09ecd86..afd5380 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_pipeline_archive.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_pipeline_archive.mm
+@@ -39,7 +39,10 @@
+     bool lookup_only = false;                   // another process owns the directory; set by Open
+     int lock_fd = -1;                           // <dir>/pipelines.lock, held for the life of the process
+     id<MTLBinaryArchive> archive = nil;         // additions since the last save (written to `path`); q only
+-    NSArray<id<MTLBinaryArchive>>* list = nil; // all archives (files read and written, then `archive`); mu
++    // archives for lookups: files read and archives saved this session, never `archive` itself. An
++    // archive being added to on q while pipeline creation on other threads reads it crashed inside
++    // Metal (MultiLevelBinaryCache::getElement, 2026-12-07). mu
++    NSArray<id<MTLBinaryArchive>>* list = nil;
+     std::string dir, path, index_path;          // path: q only
+     int next_file = 0;                          // q only
+     uint64_t budget = 0;
+@@ -234,8 +237,13 @@ bool AppendRecord(int file_no, const std::vector<uint64_t>& keys) {
+     return ok;
+ }
+ 
+-// Starts a new in-memory archive for later additions (the old one stays in the list for lookups).
+-void StartNewArchive() {
++// Starts a new in-memory archive for later additions; a saved old one (no longer added to) joins
++// the list for lookups.
++void StartNewArchive(bool keep_old) {
++    if (keep_old && A.archive) {
++        std::lock_guard<std::mutex> lk(A.mu);
++        A.list = [A.list arrayByAddingObject:A.archive];
++    }
+     NSError* e = nil;
+     id<MTLBinaryArchive> next = NewArchive(A.dev, nil, &e);
+     if (!next) {
+@@ -245,8 +253,6 @@ void StartNewArchive() {
+         return;
+     }
+     A.archive = next;
+-    std::lock_guard<std::mutex> lk(A.mu);
+-    A.list = [A.list arrayByAddingObject:next];
+ }
+ 
+ enum class SaveKind { Batch, Timer, Now };
+@@ -271,7 +277,7 @@ bool SaveOnQueue(SaveKind kind) {
+         }
+         A.dirty = false;
+         A.backoff = true;
+-        StartNewArchive();
++        StartNewArchive(false);
+         return false;
+     }
+     if (rename(tmp.UTF8String, A.path.c_str()) != 0) {
+@@ -304,7 +310,7 @@ bool SaveOnQueue(SaveKind kind) {
+                 (unsigned long long)(A.file_bytes >> 20), (unsigned long long)(A.budget >> 20));
+         A.adding = false;
+     }
+-    if (A.adding) StartNewArchive();
++    if (A.adding) StartNewArchive(true);
+     return ok;
+ }
+ 
+@@ -316,6 +322,7 @@ void AddImpl(uint64_t key, Desc* d, AddFn add) {
+         if (!A.keys.insert(key).second) return;
+     }
+     Desc* copy = [d copy];
++    copy.binaryArchives = nil; // the add compiles on q without reading archives other threads read
+     dispatch_async(A.q, ^{
+         NSError* e = nil;
+         if (!A.adding) {
+@@ -480,7 +487,6 @@ bool Open(id<MTLDevice> dev, const std::string& dir, uint64_t budget_bytes) {
+     A.file_bytes = total;
+     A.next_file = files.empty() ? 0 : files.rbegin()->first + 1;
+     A.path = FilePath(A.next_file++);
+-    [list addObject:A.archive];
+     A.list = list;
+     A.enabled = true;
+     A.adding = true;
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_rectlist.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_rectlist.h
+index 3a8320a..9cccf7e 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_rectlist.h
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_rectlist.h
+@@ -124,6 +124,9 @@ struct Geometry {
+     uint64_t index_length = 0; // bytes readable at index_offset (Metal 4 needs it)
+     MTLIndexType index_type = MTLIndexTypeUInt16;
+     uint32_t expand_count = 0; // vertices of the expansion draw (0: 6 per rectangle of `count`)
++    // Direct draws: instances captured and expanded per round, all reusing the shared capture
++    // buffer (0: all at once). Both vertex shaders index it by instance - base instance.
++    uint32_t batch = 0;
+ };
+ 
+ // What rect_list_prep (ps4_gnm_util_passes) writes for an indirect draw.
+@@ -169,8 +172,8 @@ struct Buffers {
+ // the fragment shader's resources, and set the draw's fixed-function state. Afterwards the
+ // encoder's pipeline is `expand` and vertex buffer slots 0, 1, 2, capture_slot and params_slot
+ // hold `b`.
+-inline void Encode(ps4gnm::GnmBackend& be, id<MTLRenderPipelineState> capture, id<MTLRenderPipelineState> expand,
+-                   const Geometry& g, const Buffers& b) {
++inline void EncodeOnce(ps4gnm::GnmBackend& be, id<MTLRenderPipelineState> capture, id<MTLRenderPipelineState> expand,
++                       const Geometry& g, const Buffers& b) {
+     using namespace ps4gnm;
+     be.SetRenderPipeline(capture);
+     be.BindBuffer(GnmStage::Vertex, b.capture_slot, b.vertices, b.vertices_off);
+@@ -216,6 +219,22 @@ inline void Encode(ps4gnm::GnmBackend& be, id<MTLRenderPipelineState> capture, i
+     be.Draw(e);
+ }
+ 
++inline void Encode(ps4gnm::GnmBackend& be, id<MTLRenderPipelineState> capture, id<MTLRenderPipelineState> expand,
++                   const Geometry& g, const Buffers& b) {
++    if (b.args || !g.batch || g.batch >= g.instances) {
++        EncodeOnce(be, capture, expand, g, b);
++        return;
++    }
++    for (uint32_t done = 0; done < g.instances; done += g.batch) {
++        // the shared capture buffer: this round's capture overwrites what the last expansion read
++        be.Barrier(ps4gnm::kGnmStageVertex, ps4gnm::kGnmStageVertex, ps4gnm::kGnmScopeBuffers);
++        Geometry r = g;
++        r.instances = std::min(g.batch, g.instances - done);
++        r.base_instance = g.base_instance + done;
++        EncodeOnce(be, capture, expand, r, b);
++    }
++}
++
+ // The Metal libraries of a RectList draw's two vertex shaders (capture and expansion), compiled in
+ // the background by CompileLibrary: how many are still compiling, and whether Metal rejected one.
+ struct LibraryStatus {
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
+index 6520b00..a1ade16 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
+@@ -1123,12 +1123,16 @@ private:
+     // the layered color target a 3D T# reads, if it was written after any 3D target there
+     Entry* VolumeSourceLocked(const ImageDesc& img) const;
+     void VolumeToLayersLocked(Entry* e);
++    void NewerFormatToTargetLocked(Entry* e);
+     void CopyLayersToVolumeLocked(id<MTLTexture> layers, id<MTLTexture> volume);
+     void HashPagesLocked(Entry* e);
+     bool PageUnchangedLocked(Entry* e);
+     mutable uint64_t write_order_ = 0; // StampWriteLocked's counter
+     // addresses where a sampled image skipped a newer surface that does not cover it (logged once)
+     std::unordered_set<uint64_t> skipped_newer_logged_;
++    // DepthHoldsImage: addresses where an overwritten depth target was not read as color (logged once)
++    mutable std::unordered_set<uint64_t> overwritten_logged_;
++    mutable std::vector<Entry*> depth_overlap_scratch_; // DepthHoldsImage, kept to avoid allocations
+     mutable bool superseded_logged_ = false; // SupersededLocked logged its first superseded entry
+     // Drops the entry's guest-newer mark (before it is deleted).
+     void UnmarkLocked(const Entry* e);
+@@ -1157,6 +1161,7 @@ private:
+     // Sampled entries sorted by address, with the running maximum end of each prefix.
+     std::vector<std::pair<Entry*, uint64_t>> sampled_ranges_;
+     bool sampled_ranges_dirty_ = false;
++    void SampledRangesLocked(); // rebuilds sampled_ranges_ if dirty (mutex_ held)
+     // Address ranges of GPU-owned entries sorted by start, with the running maximum of their
+     // ends, for OverlapsGpuTexture. gpu_version_ changes whenever a GPU-owned entry is added,
+     // removed or resized (TrackLocked); the index is rebuilt when it was built for another
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
+index fcc3869..eb99c0f 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
+@@ -3995,6 +3995,36 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+     }
+ }
+ 
++// A color target about to be drawn to whose memory was drawn since as another format of the same
++// texel size and layout: it gets those bits first. Watch Dogs writes its post-effect mask as
++// 2_10_10_10 over the G-buffer's material target, then MIN-blends characters into the same memory
++// as 8_8_8_8; without this the blend reads the stale material image (outlined plants and fences).
++void TextureCache::NewerFormatToTargetLocked(Entry* e) {
++    if (e->samples != 1 || e->tex_type != MTLTextureType2D || !copy_hook_.preserve) return;
++    const uint32_t bpp = GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block;
++    Entry* n = LastWrittenLocked(e->address, Entry::Color, [&](const Entry* c) {
++        return c != e && c->tex_type == MTLTextureType2D && c->samples == 1 && c->width == e->width &&
++               c->height == e->height && c->surf.pitch == e->surf.pitch && c->surf.tile_mode == e->surf.tile_mode &&
++               c->surf.alt_tile == e->surf.alt_tile && GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block == bpp;
++    });
++    if (!n || n->write_order <= e->write_order || !n->tex) return;
++    id<MTLTexture> src = n->tex;
++    if (src.pixelFormat != e->tex.pixelFormat) {
++        if (!(src.usage & MTLTextureUsagePixelFormatView)) return;
++        src = [src newTextureViewWithPixelFormat:e->tex.pixelFormat];
++        if (!src) return;
++    }
++    static bool logged = false;
++    if (!logged) {
++        logged = true;
++        fprintf(stderr, "[gnm-tex] 0x%llx: color target (mtl %u) takes the newer %ux%u surface written as mtl %u\n",
++                (unsigned long long)e->address, e->mtl_format, n->width, n->height, n->mtl_format);
++    }
++    copy_hook_.preserve(copy_hook_.ctx, src, e->tex, MTLSizeMake(e->width, e->height, 1));
++    // the copy holds the newer write: stamp so later lookups see this entry as current
++    StampWriteLocked(e);
++}
++
+ // A volume about to be stored to whose memory was drawn to layer by layer since: a dispatch that
+ // stores only part of it keeps the rest, so it gets the layers first.
+ void TextureCache::PrepareVolumeStorage(const ImageDesc& img) {
+@@ -4486,6 +4516,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+                 if (!e->color_twin) return nil;
+                 attachment = e->color_twin;
+             }
++            NewerFormatToTargetLocked(e);
+             e->generation++;
+             stats.hits++;
+             GpuWroteLocked(e); // drawn into: earlier buffer writes no longer describe it
+@@ -4634,6 +4665,22 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+     return TouchLocked(e), e->tex;
+ }
+ 
++// The sampled entries by address, each with the largest end among it and those before it (rebuilt
++// after sampled entries come or go).
++void TextureCache::SampledRangesLocked() {
++    if (!sampled_ranges_dirty_) return;
++    sampled_ranges_.clear();
++    for (auto& kv : entries_)
++        if (kv.second->kind == Entry::Sampled) sampled_ranges_.emplace_back(kv.second, 0);
++    std::sort(sampled_ranges_.begin(), sampled_ranges_.end(), [](const auto& a, const auto& b) {
++        return a.first->address < b.first->address;
++    });
++    uint64_t max_end = 0;
++    for (auto& [e, prefix_end] : sampled_ranges_)
++        prefix_end = max_end = std::max(max_end, e->address + e->size);
++    sampled_ranges_dirty_ = false;
++}
++
+ void TextureCache::InvalidateRange(uint64_t addr, uint64_t size, bool include_rts, uint64_t write_epoch) {
+     // Whole-memory submission polling (OnSubmit): advance the submission epoch in O(1) without
+     // locking or walking every entry. Bound sampled textures lazily check their guest-memory
+@@ -4652,18 +4699,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+         stats.invalidations++;
+     };
+     if (!include_rts) {
+-        if (sampled_ranges_dirty_) {
+-            sampled_ranges_.clear();
+-            for (auto& kv : entries_)
+-                if (kv.second->kind == Entry::Sampled) sampled_ranges_.emplace_back(kv.second, 0);
+-            std::sort(sampled_ranges_.begin(), sampled_ranges_.end(), [](const auto& a, const auto& b) {
+-                return a.first->address < b.first->address;
+-            });
+-            uint64_t max_end = 0;
+-            for (auto& [e, prefix_end] : sampled_ranges_)
+-                prefix_end = max_end = std::max(max_end, e->address + e->size);
+-            sampled_ranges_dirty_ = false;
+-        }
++        SampledRangesLocked();
+         auto it = std::lower_bound(sampled_ranges_.begin(), sampled_ranges_.end(), end,
+                                    [](const auto& range, uint64_t v) { return range.first->address < v; });
+         while (it != sampled_ranges_.begin() && (--it)->second > addr) {
+@@ -4707,24 +4743,22 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+             w[n++] = w[i];
+     }
+     w.resize(n);
+-    std::vector<uint64_t> max_end(n); // max end of w[0..i]
+-    for (size_t i = 0; i < n; ++i) max_end[i] = std::max(i ? max_end[i - 1] : 0, w[i].addr + w[i].size);
+     TimedLock lk(mutex_);
+-    for (auto& kv : entries_) {
+-        Entry* e = kv.second;
+-        if (e->kind != Entry::Sampled) continue;
+-        const uint64_t a = e->address, b = e->address + e->size;
+-        // ranges starting before the end of the texture, walked back while they can reach it
+-        size_t j = std::lower_bound(w.begin(), w.end(), b, [](const WriteRange& r, uint64_t v) { return r.addr < v; }) -
+-                   w.begin();
+-        while (j > 0 && max_end[j - 1] > a) {
+-            const WriteRange& r = w[--j];
+-            if (r.addr + r.size > a && e->gpu_upload_epoch <= r.epoch) {
+-                e->dirty = true;
+-                e->cpu_digest_valid = false;
+-                stats.invalidations++;
+-                break;
+-            }
++    // Per write, the sampled entries it overlaps, from the address index (as InvalidateRange): run
++    // at every command buffer's completion, a walk of all entries held the lock for milliseconds
++    // once streaming had filled the cache, and the encoder waited for it.
++    SampledRangesLocked();
++    for (const WriteRange& r : w) {
++        const uint64_t end = r.addr + r.size;
++        auto it = std::lower_bound(sampled_ranges_.begin(), sampled_ranges_.end(), end,
++                                   [](const auto& range, uint64_t v) { return range.first->address < v; });
++        while (it != sampled_ranges_.begin() && (--it)->second > r.addr) {
++            Entry* e = it->first;
++            if (e->address + e->size <= r.addr || e->gpu_upload_epoch > r.epoch) continue;
++            if (e->dirty && !e->cpu_digest_valid) continue; // marked by an earlier write
++            e->dirty = true;
++            e->cpu_digest_valid = false;
++            stats.invalidations++;
+         }
+     }
+ }
+@@ -4853,7 +4887,27 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+     const Entry* c = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* e) {
+         return GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block == img.pixel.bytes_per_block && extent(e);
+     });
+-    return !c || c->write_order <= d->write_order;
++    if (c && c->write_order > d->write_order) return false;
++    // A color surface of another texel size written over the image's bytes after the depth target
++    // overwrote what the depth target holds there, so its depth values are not that image: Watch
++    // Dogs draws RGBA16F blur targets over its shadow depth and then samples that memory as an
++    // 800x450 RGBA8 overlay blended by its alpha. Viewing the shadow depth as that overlay covered
++    // the scene with red; the image is now read like any other texture (guest memory).
++    SurfaceLayout layout{};
++    if (!ComputeSurfaceLayout(img.ToSurfaceDesc(), &layout)) return true;
++    GpuEntriesOverlappingLocked(img.address, std::max<uint64_t>(layout.total_size, 1), &depth_overlap_scratch_);
++    for (const Entry* o : depth_overlap_scratch_) {
++        if (o->kind != Entry::Color || o->write_order <= d->write_order) continue;
++        if (GetPixelFormat(o->dfmt, o->nfmt).bytes_per_block == img.pixel.bytes_per_block) continue;
++        if (overwritten_logged_.insert(img.address).second)
++            fprintf(stderr,
++                    "[gnm-tex] 0x%llx: the %ux%u depth target a %ux%u color T# would read was overwritten by a newer "
++                    "%ux%u color surface at 0x%llx; not read as that image (logged once per address)\n",
++                    (unsigned long long)img.address, d->width, d->height, img.width, img.height, o->width, o->height,
++                    (unsigned long long)o->address);
++        return false;
++    }
++    return true;
+ }
+ 
+ bool TextureCache::StencilHoldsImage(const ImageDesc& img, uint64_t z_address) const {
+@@ -5498,10 +5552,34 @@ bool SmallTargetTexelsAt(const ColorTarget& c, uint32_t width, uint32_t height,
+ }
+ 
+ static bool ReadTextureBytes(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTexture> tex,
+-                             uint32_t slice, std::vector<uint8_t>* out, uint32_t* row_bytes) {
++                             uint32_t slice, std::vector<uint8_t>* out, uint32_t* row_bytes,
++                             bool resolve_ms = false) {
+     const RowFmt rf = RowFmtFromMtl((uint32_t)tex.pixelFormat);
+     const uint32_t bpe = RowFmtBytes(rf);
+-    if (bpe == 0 || tex.sampleCount > 1) return false;
++    if (bpe == 0) return false;
++    if (tex.sampleCount > 1) {
++        if (!resolve_ms) return false;
++        // debugging readback of a multisampled color target: resolve (average) it into a 1x copy
++        if (tex.textureType != MTLTextureType2DMultisample || slice != 0) return false;
++        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:tex.pixelFormat
++                                                                                       width:tex.width
++                                                                                      height:tex.height
++                                                                                   mipmapped:NO];
++        td.usage = MTLTextureUsageRenderTarget;
++        td.storageMode = MTLStorageModePrivate;
++        id<MTLTexture> one = [dev newTextureWithDescriptor:td];
++        if (!one) return false;
++        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
++        rp.colorAttachments[0].texture = tex;
++        rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
++        rp.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
++        rp.colorAttachments[0].resolveTexture = one;
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        return ReadTextureBytes(dev, q, one, 0, out, row_bytes);
++    }
+     const uint32_t w = (uint32_t)tex.width, h = (uint32_t)tex.height;
+     *row_bytes = w * bpe;
+     out->resize((size_t)*row_bytes * h);
+@@ -5540,7 +5618,7 @@ static bool ReadTextureBytes(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTex
+     DrainQueueLocked();
+     std::vector<uint8_t> raw;
+     uint32_t row;
+-    if (!ReadTextureBytes(device_, queue_, tex, 0, &raw, &row)) return false;
++    if (!ReadTextureBytes(device_, queue_, tex, 0, &raw, &row, true)) return false;
+     const RowFmt rf = RowFmtFromMtl((uint32_t)tex.pixelFormat);
+     const uint32_t w = (uint32_t)tex.width, h = (uint32_t)tex.height;
+     out->resize((size_t)w * h * 4);
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm
+index a2febd1..cf69d8b 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm
+@@ -84,6 +84,13 @@ fragment StencilOut stencil_from_color_fs(VOut in [[stage_in]], texture2d<uint>
+     o.stencil = src.read(p).r;
+     return o;
+ }
++// the same 8 bits stored through an R8 unorm image
++fragment StencilOut stencil_from_unorm_fs(VOut in [[stage_in]], texture2d<float> src [[texture(0)]]) {
++    uint2 p = min(uint2(in.pos.xy), uint2(src.get_width() - 1, src.get_height() - 1));
++    StencilOut o;
++    o.stencil = uint(rint(saturate(src.read(p).r) * 255.0));
++    return o;
++}
+ struct DepthOut { float depth [[depth(any)]]; };
+ fragment DepthOut depth_from_ms_fs(VOut in [[stage_in]], depth2d_ms<float> src [[texture(0)]]) {
+     uint2 p = min(uint2(in.pos.xy), uint2(src.get_width() - 1, src.get_height() - 1));
+diff --git a/pkg/runtime/modules/libScePad/ps4_pad.m b/pkg/runtime/modules/libScePad/ps4_pad.m
+index 12ccf1f..b36fa09 100644
+--- a/pkg/runtime/modules/libScePad/ps4_pad.m
++++ b/pkg/runtime/modules/libScePad/ps4_pad.m
+@@ -513,6 +513,14 @@ static void pad_key_apply(unsigned short keyCode, int isDown) {
+ }
+ 
+ void ps4_pad_handle_key(unsigned short keyCode, int isDown) {
++  // While a controller is connected the keyboard is not a pad: a key pressed by accident (or a
++  // hand resting on Shift, the L2 key) would otherwise mix into what the controller sends.
++  // Releases still apply, so a key held when the controller connected is let go.
++  if (isDown) {
++    @autoreleasepool {
++      if (pad_controller()) return;
++    }
++  }
+   pthread_mutex_lock(&g_pad_mutex);
+   pad_key_apply(keyCode, isDown);
+   pthread_mutex_unlock(&g_pad_mutex);
+@@ -553,6 +561,8 @@ void ps4_pad_release_keys(void) {
+ //                                                frame / the color target after each of its
+ //                                                draws (needs PS4_SCREENSHOT_DIR)
+ //   trace                                        log the GPU work of the next frame
++//   framecapture                                 frame capture of the next frame, every pass
++//                                                (needs PS4_GNM_SYNC_ENCODE=1; PS4_GNM_CAPTURE_DIR)
+ //   gpucapture                                   write the next sync-path guest memory dispatch as
+ //                                                a Metal GPU trace (needs PS4_SCREENSHOT_DIR and
+ //                                                MTL_CAPTURE_ENABLED=1)
+@@ -565,6 +575,7 @@ void ps4_pad_release_keys(void) {
+ extern volatile int g_ps4_gnm_gpu_capture_request;
+ typedef enum {
+   PAD_CTL_HOLD, PAD_CTL_SHOT, PAD_CTL_DUMPRT, PAD_CTL_DUMPDRAWS, PAD_CTL_TRACE, PAD_CTL_GPUCAPTURE, PAD_CTL_CLOSE,
++  PAD_CTL_FRAMECAPTURE,
+   PAD_CTL_TERMINATE
+ } PadCtlKind;
+ typedef struct { PadCtlKind kind; long dur; uint32_t mask; int lx, ly, rx, ry, in_flips; } PadCtlCmd;
+@@ -575,6 +586,7 @@ static void ps4_pad_control_action(PadCtlKind kind) {
+   case PAD_CTL_DUMPRT: g_ps4_gnm_dump_request |= 1; break;
+   case PAD_CTL_DUMPDRAWS: g_ps4_gnm_dump_request |= 2; break;
+   case PAD_CTL_TRACE: g_ps4_gnm_dump_request |= 4; break;
++  case PAD_CTL_FRAMECAPTURE: g_ps4_gnm_dump_request |= 8; break;
+   case PAD_CTL_GPUCAPTURE: g_ps4_gnm_gpu_capture_request = 1; break;
+   case PAD_CTL_CLOSE: {
+     extern void ps4_metal_screen_request_close(void);
+@@ -629,6 +641,8 @@ static void ps4_pad_control_file(uint32_t *buttons, uint8_t *lx, uint8_t *ly, ui
+       cmd.kind = PAD_CTL_DUMPDRAWS;
+     } else if (strncmp(line, "trace", 5) == 0) {
+       cmd.kind = PAD_CTL_TRACE;
++    } else if (strncmp(line, "framecapture", 12) == 0) {
++      cmd.kind = PAD_CTL_FRAMECAPTURE;
+     } else if (strncmp(line, "gpucapture", 10) == 0) {
+       cmd.kind = PAD_CTL_GPUCAPTURE;
+     } else if (strncmp(line, "close", 5) == 0) {
+diff --git a/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m b/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
+index 40b35f2..9d1516b 100644
+--- a/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
++++ b/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
+@@ -66,6 +66,23 @@ - (void)keyDown:(NSEvent *)event { (void)event; }
+ - (void)keyUp:(NSEvent *)event { (void)event; }
+ @end
+ 
++// A borderless window must opt in to keyboard focus.
++@interface PS4BorderlessWindow : NSWindow
++@end
++
++@implementation PS4BorderlessWindow
++- (BOOL)canBecomeKeyWindow { return YES; }
++- (BOOL)canBecomeMainWindow { return YES; }
++@end
++
++// PS4_BORDERLESS=1: a window covering the whole screen with the menu bar and Dock hidden, instead
++// of a macOS fullscreen Space. macOS turns Game Mode on for fullscreen games, and frames ran at
++// half speed then (2026-12-07); a borderless window is not fullscreen, so Game Mode stays off.
++static bool borderless_mode(void) {
++    const char *e = getenv("PS4_BORDERLESS");
++    return e && e[0] == '1';
++}
++
+ static PS4ScreenDelegate *g_screenDelegate = nil;
+ static NSWindow *g_window = nil;
+ static PS4MetalView *g_view = nil;
+@@ -203,15 +220,35 @@ static int metal_screen_init_main(int width, int height, const char *title) {
+         g_commandQueue = [g_device newCommandQueue];
+ 
+         NSRect frame = NSMakeRect(100, 100, g_width / 1.5, g_height / 1.5);
++        // PS4_WINDOW_SIZE=<w>x<h>: the window's content size in points (windowed mode)
++        const char *ws = getenv("PS4_WINDOW_SIZE");
++        if (ws) {
++            int ww = 0, wh = 0;
++            if (sscanf(ws, "%dx%d", &ww, &wh) == 2 && ww >= 320 && wh >= 180) frame.size = NSMakeSize(ww, wh);
++        }
+         NSUInteger styleMask = NSWindowStyleMaskTitled |
+                                NSWindowStyleMaskClosable |
+                                NSWindowStyleMaskMiniaturizable |
+                                NSWindowStyleMaskResizable;
+ 
+-        g_window = [[NSWindow alloc] initWithContentRect:frame
+-                                               styleMask:styleMask
+-                                                 backing:NSBackingStoreBuffered
+-                                                   defer:NO];
++        const bool borderless = borderless_mode() && !getenv("PS4_BACKGROUND_WINDOW");
++        if (borderless) {
++            NSScreen *screen = [NSScreen mainScreen];
++            if (screen) frame = screen.frame;
++            styleMask = NSWindowStyleMaskBorderless;
++        }
++        g_window = [[(borderless ? [PS4BorderlessWindow class] : [NSWindow class]) alloc]
++            initWithContentRect:frame
++                      styleMask:styleMask
++                        backing:NSBackingStoreBuffered
++                          defer:NO];
++        if (borderless) {
++            [g_window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenNone];
++            [NSApp setPresentationOptions:NSApplicationPresentationHideDock |
++                                          NSApplicationPresentationHideMenuBar];
++            fprintf(stderr, "[metal-screen] borderless window covering the screen (%.0fx%.0f)\n",
++                    frame.size.width, frame.size.height);
++        }
+         NSString *titleStr = title ? [NSString stringWithUTF8String:title] : @"PS4Recomp - Display";
+         [g_window setTitle:titleStr];
+         [g_window setDelegate:g_screenDelegate];
+@@ -258,6 +295,13 @@ static int metal_screen_init_main(int width, int height, const char *title) {
+         } else {
+             [g_window makeKeyAndOrderFront:nil];
+             [NSApp activateIgnoringOtherApps:YES];
++            // PS4_FULLSCREEN=1: a macOS fullscreen Space (macOS may turn Game Mode on; the
++            // launcher turns it off for the app). PS4_BORDERLESS=1 covers the screen without one.
++            const char *fs = getenv("PS4_FULLSCREEN");
++            if (fs && fs[0] == '1' && !borderless) {
++                [g_window center];
++                [g_window toggleFullScreen:nil];
++            }
+         }
+ 
+         // Create the backing 2D screen texture
+diff --git a/pkg/runtime/modules/libSceVideoOut/ps4_present_queue.c b/pkg/runtime/modules/libSceVideoOut/ps4_present_queue.c
+index 7cba782..8006099 100644
+--- a/pkg/runtime/modules/libSceVideoOut/ps4_present_queue.c
++++ b/pkg/runtime/modules/libSceVideoOut/ps4_present_queue.c
+@@ -70,6 +70,15 @@ ps4_present_plan ps4_flip_pacer_plan(ps4_flip_pacer *p, ps4_present_mode mode, i
+     p->last_tick = tick;
+     p->has_last = true;
+     plan.not_before_ns = ps4_vblank_tick_ns(p->epoch_ns, tick);
++    // An adaptive (ProMotion) screen still shows frames on its own refresh grid. A frame that
++    // reaches it just after a refresh slips one refresh, and the next one, on time, then shows
++    // early: 41.7 ms then 25 ms at 30 fps on a 120 Hz screen, a visible judder (2026-12-07).
++    // A minimum on-screen time a half refresh short of the guest interval keeps each frame up
++    // its full interval, so a late frame slips once and the cadence stays even.
++    if (d.variable && d.hz > 0) {
++        const double guest = (double)divider / PS4_VBLANK_HZ, refresh = 1.0 / d.hz;
++        if (guest > refresh * 1.05) plan.min_duration = guest - refresh * 0.5;
++    }
+     return plan;
+ }
+ 
+diff --git a/pkg/runtime/modules/libSceVideoOut/ps4_videoout.c b/pkg/runtime/modules/libSceVideoOut/ps4_videoout.c
+index 7b5a45c..c4df010 100644
+--- a/pkg/runtime/modules/libSceVideoOut/ps4_videoout.c
++++ b/pkg/runtime/modules/libSceVideoOut/ps4_videoout.c
+@@ -332,7 +332,18 @@ int32_t sceVideoOutSetFlipRate(int32_t handle, int32_t fliprate) {
+     pthread_mutex_lock(&vh->mutex);
+     if (vh->flipRate != fliprate) fprintf(stderr, "[videoout] SetFlipRate(handle=%d, rate=%d)\n", handle, fliprate);
+     vh->flipRate = fliprate;
+-    ps4_metal_screen_set_guest_flip_rate(fliprate);
++    // PS4_FLIP_RATE=<0|1|2> (opt-in): present at that rate instead of the guest's (0: every
++    // vblank, 60 Hz; 1: 30 Hz; 2: 20 Hz), e.g. to run a 30 Hz game at up to 60 frames per second.
++    // Only for games that time their simulation by the clock, not by counting frames.
++    static int s_override = -2;
++    if (s_override == -2) {
++        const char *e = getenv("PS4_FLIP_RATE");
++        s_override = (e && e[0] >= '0' && e[0] <= '2' && !e[1]) ? e[0] - '0' : -1;
++    }
++    if (s_override >= 0 && s_override != fliprate)
++        fprintf(stderr, "[videoout] PS4_FLIP_RATE=%d: presenting at rate %d instead of the guest's %d\n", s_override,
++                s_override, fliprate);
++    ps4_metal_screen_set_guest_flip_rate(s_override >= 0 ? s_override : fliprate);
+     pthread_mutex_unlock(&vh->mutex);
+ 
+     pthread_mutex_unlock(&g_video_table_mutex);
+diff --git a/pkg/runtime/modules/libkernel/ps4_kernel_time.c b/pkg/runtime/modules/libkernel/ps4_kernel_time.c
+index 86c409c..2d2d2e8 100644
+--- a/pkg/runtime/modules/libkernel/ps4_kernel_time.c
++++ b/pkg/runtime/modules/libkernel/ps4_kernel_time.c
+@@ -14,10 +14,10 @@
+ //    the host clock.
+ //
+ // Deliberate differences:
+-//  * The TSC runs at RECOMP_TSC_FREQ: the lifted RDTSC instruction scales the host counter by
+-//    that compile-time constant (pkg/lifter guestTscFreq), so sceKernelGetTscFrequency and
+-//    sceKernelReadTsc report the same fixed rate in base and Neo mode. shadPS4 patches RDTSC
+-//    at run time and picks 2.133 / 1.594 GHz by mode.
++//  * The TSC runs at recomp_tsc_freq, the CPU clock of the console mode as shadPS4 picks it
++//    (2.133 / 1.594 GHz): the lifted RDTSC instruction scales the host counter by that variable,
++//    so sceKernelGetTscFrequency and sceKernelReadTsc report the same rate. shadPS4 patches RDTSC
++//    at run time instead.
+ //  * shadPS4 asserts on clock ids posix_clock_getres does not map (UNREACHABLE); here they fail
+ //    with EINVAL, what FreeBSD's clock_getres returns for an unknown clock.
+ //  * sceKernelSleep sleeps seconds * 1e6 microseconds in 64 bits; shadPS4 multiplies in 32 bits.
+@@ -33,6 +33,8 @@
+ #define NSEC_PER_SEC 1000000000LL
+ #define ORBIS_KERNEL_ERROR_UNKNOWN 0x80020000u
+ 
++uint64_t recomp_tsc_freq = PS4_CPU_FREQ_BASE; // ps4_kernel_time_start sets it by mode
++
+ static uint64_t g_initial_ptc;
+ static struct timespec g_network_boottime; // CLOCK_REALTIME at process start
+ static struct timespec g_initial_uptime;   // CLOCK_MONOTONIC at process start
+@@ -52,6 +54,13 @@ static inline void *guest_ptr(GuestContext *ctx, uint64_t addr) {
+     return addr ? (void *)(ctx->mem_base + addr) : NULL;
+ }
+ 
++// Called by main once the startup settings (PS4 Pro mode) are known, before the guest starts:
++// the TSC rate of the mode, and the process time counter starts from 0 in it.
++void ps4_kernel_time_start(void) {
++    recomp_tsc_freq = sceKernelGetCpuFrequency();
++    g_initial_ptc = recomp_rdtsc();
++}
++
+ // A posix shim's failure: -1 with the guest errno.
+ static void posix_fail(GuestContext *ctx, int err) {
+     set_guest_errno(ctx, err);

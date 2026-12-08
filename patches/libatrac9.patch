@@ -1,0 +1,30 @@
+diff --git a/C/src/error_codes.h b/C/src/error_codes.h
+index bbdece6..3741554 100644
+--- a/C/src/error_codes.h
++++ b/C/src/error_codes.h
+@@ -22,7 +22,8 @@ typedef enum At9Status
+ 	ERR_UNPACK_SCALE_FACTOR_MODE_INVALID,
+ 	ERR_UNPACK_SCALE_FACTOR_OOB,
+ 
+-	ERR_UNPACK_EXTENSION_DATA_INVALID
++	ERR_UNPACK_EXTENSION_DATA_INVALID,
++	ERR_UNPACK_SPECTRUM_PRECISION_INVALID // no Huffman codebook for this precision
+ } At9Status;
+ 
+ #define ERROR_CHECK(x) do { \
+diff --git a/C/src/unpack.c b/C/src/unpack.c
+index 8b66e49..9e31419 100644
+--- a/C/src/unpack.c
++++ b/C/src/unpack.c
+@@ -365,7 +365,11 @@ static At9Status ReadSpectra(Channel* channel, BitReaderCxt* br)
+ 		const int precision = channel->Precisions[i] + 1;
+ 		if (precision <= maxHuffPrecision)
+ 		{
++			// precisions below 2 have no table (HuffmanSpectrum[..][0..1] are empty): a corrupt
++			// frame, rejected instead of reading through a null Lookup
++			if (precision < 2 || channel->CodebookSet[i] > 1) return ERR_UNPACK_SPECTRUM_PRECISION_INVALID;
+ 			const HuffmanCodebook* huff = &HuffmanSpectrum[channel->CodebookSet[i]][precision][QuantUnitToCodebookIndex[i]];
++			if (!huff->Lookup) return ERR_UNPACK_SPECTRUM_PRECISION_INVALID;
+ 			const int groupCount = subbandCount >> huff->ValueCountPower;
+ 			for (int j = 0; j < groupCount; j++)
+ 			{

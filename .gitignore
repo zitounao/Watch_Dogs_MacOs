@@ -1,0 +1,8 @@
+launcher/build/
+.DS_Store
+*.log
+# Never commit game files or builds made from them
+*.bin
+*.app/
+eboot*
+build/
