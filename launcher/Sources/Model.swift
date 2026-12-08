@@ -100,6 +100,14 @@ final class Launcher: ObservableObject {
     var appURL: URL { URL(fileURLWithPath: buildPath).appendingPathComponent("game/eboot.app") }
     var requirementsMet: Bool { !requirements.contains { $0.state == .missing } }
     var canBuild: Bool { requirementsMet && game != nil && !building && !running }
+    // The game binary (over 200 MB) is paged in from disk as new code runs: from an external
+    // (USB) drive that showed as 100-600 ms hitches, so the build belongs on the internal drive.
+    var buildOnExternalDrive: Bool {
+        var url = URL(fileURLWithPath: buildPath)
+        while !FileManager.default.fileExists(atPath: url.path) && url.path != "/" { url.deleteLastPathComponent() }
+        let v = try? url.resourceValues(forKeys: [.volumeIsInternalKey])
+        return v?.volumeIsInternal == false
+    }
     var canPlay: Bool { isBuilt && !building && !running && FileManager.default.fileExists(atPath: dumpPath + "/eboot.bin") }
 
     // MARK: requirements

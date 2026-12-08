@@ -148,6 +148,7 @@ struct ContentView: View {
                     .help(m.requirementsMet ? "Recompiles eboot.bin for this Mac (about 6 GB, 15–60 minutes)"
                                             : "Install the missing requirements first")
             }
+            if m.buildOnExternalDrive { externalDriveWarning }
             if m.building || m.buildError != nil || !m.buildWarnings.isEmpty {
                 buildStatus
             }
@@ -222,6 +223,7 @@ struct ContentView: View {
             folderRow("Build", path: m.buildPath, note: "Recompiler and game app (about 6 GB)") {
                 m.choose(folder: m.buildPath, prompt: "Build here") { m.buildPath = $0 }
             }
+            if m.buildOnExternalDrive { externalDriveWarning }
             folderRow("Shader cache", path: m.cachePath, note: "Compiled shaders; delete it to rebuild them") {
                 m.choose(folder: m.cachePath, prompt: "Use this folder") { m.cachePath = $0 }
             }
@@ -260,6 +262,13 @@ struct ContentView: View {
     }
 
     // MARK: pieces
+
+    private var externalDriveWarning: some View {
+        Label("The build folder is on an external drive. The game runs its code from there and stutters; "
+              + "choose a folder on this Mac's internal drive. The game dump itself can stay on an external drive.",
+              systemImage: "exclamationmark.triangle.fill")
+            .foregroundStyle(.orange).font(.callout)
+    }
 
     private func folderRow(_ title: String, path: String, placeholder: String = "", note: String? = nil,
                            choose: @escaping () -> Void) -> some View {

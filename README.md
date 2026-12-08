@@ -22,7 +22,9 @@ dump, and the launcher builds the game on your Mac from it.
 - A Mac with **Apple Silicon** (M1 or newer). Intel Macs are not supported.
 - **macOS 15** or newer. **macOS 26+** is recommended, for Metal 4.
 - **16 GB of memory** recommended.
-- About **6 GB** of free disk space for the build, plus the game dump itself.
+- About **6 GB** of free disk space **on the internal drive** for the build. The game runs its
+  200+ MB of code from the build folder, and an external (USB) drive makes it stutter. The game
+  dump can stay on an external drive.
 - **Xcode Command Line Tools**: `xcode-select --install`
 - **[Homebrew](https://brew.sh)** with the build tools:
   ```bash

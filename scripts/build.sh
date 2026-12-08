@@ -70,6 +70,10 @@ mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 FREE_GB=$(( $(df -k "$OUT" | awk 'NR==2 {print $4}') / 1048576 ))
 [ "$FREE_GB" -ge 6 ] || fail "Only ${FREE_GB} GB free in $OUT: the build needs about 6 GB."
+MOUNT="$(df "$OUT" | awk 'NR==2 {for (i=9; i<=NF; i++) printf "%s%s", $i, (i<NF ? " " : "")}')"
+if diskutil info "$MOUNT" 2>/dev/null | grep -q "Device Location: *External"; then
+    echo "@@warn $OUT is on an external drive: the game will stutter running from it. Use a folder on the internal drive."
+fi
 
 # ---------------------------------------------------------------- toolchain
 step 3 "Fetching PS4Recomp ($UPSTREAM_COMMIT)"
