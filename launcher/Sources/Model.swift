@@ -70,7 +70,7 @@ final class Launcher: ObservableObject {
     @Published var showRequirements = false
 
     private var buildProcess: Process?
-    private var gameProcess: Process?
+    private var gamePID: pid_t?
     private var loadingSettings = false
     private let defaults = UserDefaults.standard
     static let buildSteps = 6
@@ -350,30 +350,56 @@ final class Launcher: ObservableObject {
         case .borderless: env["PS4_BORDERLESS"] = "1"
         case .fullscreen: env["PS4_FULLSCREEN"] = "1"
         }
-        let p = Process()
-        p.executableURL = appURL.appendingPathComponent("Contents/MacOS/eboot")
-        p.environment = env
-        p.standardOutput = handle
-        p.standardError = handle
-        p.terminationHandler = { [weak self] proc in
-            try? handle.write(contentsOf: Data("[launcher] game exited with code \(proc.terminationStatus)\n".utf8))
+        let exe = appURL.appendingPathComponent("Contents/MacOS/eboot").path
+        let fd = handle.fileDescriptor
+        guard let pid = Launcher.spawnDisclaimed(exe, env: env, logFD: fd) else {
+            try? handle.close()
+            buildError = "Could not start the game."
+            return
+        }
+        gamePID = pid
+        running = true
+        lastLogFile = log
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var status: Int32 = 0
+            while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+            let code = (status & 0x7f) == 0 ? (status >> 8) & 0xff : -(status & 0x7f)
+            try? handle.write(contentsOf: Data("[launcher] game exited with code \(code)\n".utf8))
             try? handle.close()
             Task { @MainActor in
                 self?.running = false
-                self?.gameProcess = nil
+                self?.gamePID = nil
             }
-        }
-        do {
-            try p.run()
-            gameProcess = p
-            running = true
-            lastLogFile = log
-        } catch {
-            buildError = "Could not start the game: \(error.localizedDescription)"
         }
     }
 
-    func stopGame() { gameProcess?.terminate() }
+    // Starts the game as its own app in macOS's eyes, as Terminal does for what it runs. A child
+    // spawned the usual way counts as part of the launcher ("responsible" process): with the
+    // launcher in the background the game was scheduled as a background app and hitched about
+    // ten times as often (1.5-7.3 frames over 100 ms per 1000, against 0.1-0.8 from Terminal).
+    nonisolated static func spawnDisclaimed(_ path: String, env: [String: String], logFD: Int32) -> pid_t? {
+        var attr: posix_spawnattr_t? = nil
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        typealias Disclaim = @convention(c) (UnsafeMutablePointer<posix_spawnattr_t?>, Int32) -> Int32
+        if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_spawnattrs_setdisclaim") {
+            _ = unsafeBitCast(sym, to: Disclaim.self)(&attr, 1)
+        }
+        var actions: posix_spawn_file_actions_t? = nil
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_adddup2(&actions, logFD, 1)
+        posix_spawn_file_actions_adddup2(&actions, logFD, 2)
+        let argv: [UnsafeMutablePointer<CChar>?] = [strdup(path), nil]
+        let envp: [UnsafeMutablePointer<CChar>?] = env.map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { argv.forEach { free($0) }; envp.forEach { free($0) } }
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, path, &actions, &attr, argv, envp)
+        return rc == 0 ? pid : nil
+    }
+
+    func stopGame() { if let pid = gamePID { kill(pid, SIGTERM) } }
 
     // MARK: helpers
 
