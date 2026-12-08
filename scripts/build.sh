@@ -96,6 +96,15 @@ APP="$OUT/game/eboot.app"
 [ -d "$APP" ] || fail "The build finished but $APP is missing."
 
 step 6 "Finishing"
+# macOS Game Mode halved the frame rate and caused hitches: drop the game's Game Mode opt-in and
+# the games category (the per-app "prefers Game Mode disabled" setting alone was not enough).
+PLIST="$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Delete :LSSupportsGameMode" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :LSApplicationCategoryType public.app-category.entertainment" "$PLIST" 2>/dev/null ||
+    /usr/libexec/PlistBuddy -c "Add :LSApplicationCategoryType string public.app-category.entertainment" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier org.ps4recomp.$TITLE_ID.player" "$PLIST"
+codesign --force --sign - "$APP" >/dev/null 2>&1 || fail "Could not re-sign $APP."
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" || true
 clang -fobjc-arc -framework Foundation "$REPO_ROOT/tools/game_mode_pref.m" -o "$OUT/toolchain/game_mode_pref"
 "$OUT/toolchain/game_mode_pref" "$APP" set || echo "@@warn Could not turn Game Mode off for the app."
 echo "$TITLE_ID $APP_VER $SHA" > "$OUT/game/.built-from"
