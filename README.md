@@ -60,15 +60,16 @@ and the launcher's log, so it can be added to `versions.txt`.
 
 | Setting | What it does |
 | --- | --- |
-| Display | Windowed (pick a size), borderless fullscreen, or a macOS fullscreen Space |
+| Display | Windowed, borderless fullscreen, or a macOS fullscreen Space |
 | Frame rate cap | 60 fps, or the PS4's own 30 fps |
 | Graphics | Metal 4 (macOS 26+) or Metal 3 |
 | Texture cache | GPU texture memory budget. 1536 MB suits 16 GB Macs; lower it if memory runs out on long drives |
 | MetalFX / FPS counter / vibration | Shared with the in-game settings window (**⌘,** while playing) |
 | Folders | Where the build, shader cache, saves and settings, and logs go |
 
-The first time you play, shaders are compiled as they appear, so expect some stutter. It goes
-away as the shader cache fills.
+The first sessions stutter while PS4 shaders are translated and compiled as they appear. It fades
+as the shader cache fills (a few sessions). Each build has its own translation cache and removes
+other builds' caches, so switching between two builds of the game restarts the warm-up.
 
 ### Building without the launcher
 

@@ -44,7 +44,6 @@ final class Launcher: ObservableObject {
     @Published var logPath: String { didSet { save("logPath", logPath) } }
     // Display and performance
     @Published var displayMode: DisplayMode { didSet { save("displayMode", displayMode.rawValue) } }
-    @Published var windowSize: String { didSet { save("windowSize", windowSize) } }
     @Published var fps60: Bool { didSet { save("fps60", fps60) } }
     @Published var metal4: Bool { didSet { save("metal4", metal4) } }
     @Published var textureCacheMB: Double { didSet { save("textureCacheMB", textureCacheMB) } }
@@ -87,7 +86,6 @@ final class Launcher: ObservableObject {
         dataPath = d.string(forKey: "dataPath") ?? Launcher.home + "/Library/Application Support/PS4Recomp"
         logPath = d.string(forKey: "logPath") ?? support + "/logs"
         displayMode = DisplayMode(rawValue: d.string(forKey: "displayMode") ?? "") ?? .windowed
-        windowSize = d.string(forKey: "windowSize") ?? "1280x720"
         fps60 = d.object(forKey: "fps60") as? Bool ?? true
         metal4 = d.object(forKey: "metal4") as? Bool ?? true
         textureCacheMB = d.object(forKey: "textureCacheMB") as? Double ?? 1536
@@ -346,7 +344,7 @@ final class Launcher: ObservableObject {
         env["PS4_FLIP_RATE"] = fps60 ? "0" : "1"
         env["PS4_GNM_TEX_CACHE_MB"] = String(Int(textureCacheMB))
         switch displayMode {
-        case .windowed: env["PS4_WINDOW_SIZE"] = windowSize
+        case .windowed: break // the game's own window size, as run_game.sh starts it
         case .borderless: env["PS4_BORDERLESS"] = "1"
         case .fullscreen: env["PS4_FULLSCREEN"] = "1"
         }
@@ -380,6 +378,7 @@ final class Launcher: ObservableObject {
     nonisolated static func spawnDisclaimed(_ path: String, env: [String: String], logFD: Int32) -> pid_t? {
         var attr: posix_spawnattr_t? = nil
         posix_spawnattr_init(&attr)
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID)) // its own session, like a Terminal shell
         defer { posix_spawnattr_destroy(&attr) }
         typealias Disclaim = @convention(c) (UnsafeMutablePointer<posix_spawnattr_t?>, Int32) -> Int32
         if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_spawnattrs_setdisclaim") {

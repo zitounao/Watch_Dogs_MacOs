@@ -188,13 +188,6 @@ struct ContentView: View {
             Picker("Display", selection: $m.displayMode) {
                 ForEach(DisplayMode.allCases) { Text($0.label).tag($0) }
             }
-            if m.displayMode == .windowed {
-                Picker("Window size", selection: $m.windowSize) {
-                    ForEach(["1280x720", "1600x900", "1920x1080", "2560x1440"], id: \.self) {
-                        Text($0.replacingOccurrences(of: "x", with: " × ")).tag($0)
-                    }
-                }
-            }
             if m.displayMode == .fullscreen {
                 Text("macOS may slow fullscreen games down with Game Mode. Borderless fullscreen avoids it.")
                     .font(.caption).foregroundStyle(.secondary)
